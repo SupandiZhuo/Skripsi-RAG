@@ -1,7 +1,6 @@
 """Validate the ordered Asset Schema v2 CSV format without opening a database.
 
-See docs/ASSET_SCHEMA_V2.md. Run `python -m skripsi_rag.asset_schema_v2 [path]`;
-the default input is data/examples/asset_data_v2.csv.
+See docs/ASSET_SCHEMA_V2.md. Run `python -m skripsi_rag.asset_schema_v2 PATH`.
 """
 
 import csv
@@ -246,7 +245,10 @@ def load_assets(path: str) -> List[Dict[str, str]]:
 
 
 def main(argv: Sequence[str]) -> int:
-    path = argv[1] if len(argv) > 1 else "data/examples/asset_data_v2.csv"
+    if len(argv) != 2:
+        print("Usage: python -m skripsi_rag.asset_schema_v2 PATH", file=sys.stderr)
+        return 2
+    path = argv[1]
     errors = validate_csv(path)
     if errors:
         print(f"FAIL: {path} - {len(errors)} error(s)")

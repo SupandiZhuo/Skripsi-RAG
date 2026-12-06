@@ -26,12 +26,11 @@ COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY evaluation/ ./evaluation/
 COPY .streamlit/config.toml ./.streamlit/config.toml
-COPY data/examples/ ./data/examples/
 RUN uv sync --locked --no-dev --no-editable --python /usr/local/bin/python \
     && uv cache clean
 
 RUN useradd --create-home --user-group --uid 10001 app \
-    && mkdir -p /app/chroma_db /app/.cache/nvd /home/app/.cache/huggingface \
+    && mkdir -p /app/data /app/chroma_db /app/.cache/nvd /home/app/.cache/huggingface \
     && chown -R app:app /app/data /app/chroma_db /app/.cache /home/app/.cache
 
 USER app

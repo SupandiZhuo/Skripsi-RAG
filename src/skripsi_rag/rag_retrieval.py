@@ -33,6 +33,54 @@ def build_document_query(nvd_data: Mapping[str, Any], asset: Mapping[str, Any]) 
         f"Vulnerability: {text(nvd_data, 'cve_id', 40)} {text(nvd_data, 'description', 160)}",
     ])
 
+# Query enrichment is restricted to scanner review. Keep the CVE experiment query unchanged.
+_SCANNER_TOPIC_TERMS = (
+    (("cross-site scripting", "cross site scripting", "xss"), "browser sessions, untrusted scripts, protected records; sesi pengguna, data sensitif"),
+    (("mass assignment",), "authorized editable fields, record modification, access control; hak akses, perubahan data"),
+    (("authentication", "authorization", "access control"), "public and protected resources, roles, login; autentikasi, otorisasi, hak akses"),
+    (("tls", "ssl", "cipher", "hsts", "strict transport"), "HTTPS transport, credentials, encryption policy; enkripsi, kerahasiaan"),
+    (("content security policy", "csp"), "browser policy, allowed sources, script execution; kebijakan keamanan browser"),
+    (("disclosure", "sensitive data", "email address", "internal path"), "data classification, intended audience, diagnostic details; klasifikasi data, informasi internal"),
+    (("reverse proxy", "firewall", "waf"), "architecture, defensive controls, informational observation; arsitektur, kontrol keamanan"),
+)
+
+
+def build_scanner_document_query(scanner: Mapping[str, Any], asset: Mapping[str, Any]) -> str:
+    """Search organizational topics using sanitized scanner title and CWE IDs only."""
+    title = scanner.get("title", "")
+    title = title[:240] if isinstance(title, str) else ""
+    import re
+    identifiers = scanner.get("cwe_ids", [])
+    if not isinstance(identifiers, (list, tuple)):
+        identifiers = []
+    cwes = [i for i in identifiers if isinstance(i, str) and re.fullmatch(r"CWE-[1-9][0-9]{0,9}", i, re.I)][:5]
+    topics = [terms for names, terms in _SCANNER_TOPIC_TERMS if any(name in title.casefold() for name in names)]
+    function = asset.get("business_function", "")
+    function = function[:180] if isinstance(function, str) else ""
+    return "\n".join([f"Finding: {title} {' '.join(cwes)}", *topics,
+                      f"Business function: {function}",
+                      "Organizational impact and security policy / dampak bisnis dan kontrol keamanan"])
+
+
+def document_coverage(context_store, asset_id: str) -> dict:
+    """Count indexed chunks and unique source documents, not accepted evidence."""
+    if context_store is None:
+        return {"status": "unavailable", "documents": None, "chunks": None}
+    try:
+        data = context_store.get(where={"asset_id": asset_id}, include=["metadatas"])
+        ids, metadata = data["ids"], data["metadatas"]
+        if len(ids) != len(metadata):
+            raise ValueError("Incomplete metadata")
+        identities = set()
+        for item in metadata:
+            if item.get("asset_id") != asset_id or not item.get("source_id") or not item.get("document_id"):
+                raise ValueError("Invalid document identity")
+            identities.add((item["source_id"], item["document_id"]))
+        return {"status": "indexed" if ids else "asset_has_no_documents", "documents": len(identities), "chunks": len(ids)}
+    except Exception:
+        return {"status": "retrieval_failed", "documents": None, "chunks": None}
+
+
 DEFAULT_TOP_K = 3
 DEFAULT_CONFIDENCE_THRESHOLD = 0.15
 
@@ -305,6 +353,8 @@ class DocumentRetrievalResult:
     rejected: List[DocumentEvidence] = field(default_factory=list)
     scoring_method: str = DOCUMENT_SCORING_METHOD
     error: Optional[str] = None
+    status: Optional[str] = None
+    scope_asset_ids: List[str] = field(default_factory=list)
 
     @property
     def candidates(self) -> List[DocumentEvidence]:
@@ -313,7 +363,12 @@ class DocumentRetrievalResult:
     def to_dict(self) -> Dict[str, Any]:
         from dataclasses import asdict
 
-        return asdict(self)
+        result = asdict(self)
+        if self.status is None:
+            result.pop("status")
+        if not self.scope_asset_ids:
+            result.pop("scope_asset_ids")
+        return result
 
 
 def retrieve_document_context(
@@ -392,3 +447,65 @@ def retrieve_document_context(
         result.accepted = []
         result.error = f"Document retrieval failed ({type(exc).__name__}): {exc}"
     return result
+
+
+
+def retrieve_group_context(
+    context_store,
+    query: str,
+    asset_id: str,
+    *,
+    top_k: int,
+    relevance_threshold: float,
+    context_status: str | None = None,
+) -> DocumentRetrievalResult:
+    """Retrieve once for an operational review group and diagnose missing evidence."""
+    result = retrieve_document_context(context_store, query, asset_id, top_k, relevance_threshold)
+    has_scoped_candidate = any(item.metadata.get("asset_id") == asset_id for item in result.candidates)
+    for item in result.rejected:
+        item.content = ""
+        item.metadata = {}
+    if context_store is None:
+        result.status = context_status if context_status in {"collection_missing", "retrieval_failed"} else "unavailable"
+    elif result.error:
+        result.status = "retrieval_failed"
+        result.error = "Organizational document retrieval failed"
+    elif result.accepted:
+        result.status = "available"
+    else:
+        result.status = "no_relevant_documents"
+        get = getattr(context_store, "get", None) or getattr(_collection(context_store), "get", None)
+        if not has_scoped_candidate and callable(get):
+            try:
+                ids = get(where={"asset_id": asset_id}, limit=1, include=[])["ids"]
+                if not isinstance(ids, list):
+                    raise ValueError("Document lookup must return an ID list")
+                if not ids:
+                    result.status = "asset_has_no_documents"
+            except Exception:
+                result.status = "retrieval_failed"
+                result.error = "Organizational document lookup failed"
+    return result
+
+
+def validate_group_retrieval(retrieval: DocumentRetrievalResult, asset_id: str, threshold: float) -> None:
+    """Keep shared evidence tied to the selected asset and configured threshold."""
+    if (not isinstance(retrieval, DocumentRetrievalResult) or retrieval.asset_id != asset_id
+            or retrieval.threshold != threshold or retrieval.scope_asset_ids):
+        raise ValueError("Shared document retrieval does not match the selected asset or threshold")
+    expected_status = {"available"} if retrieval.accepted else {
+        "collection_missing", "asset_has_no_documents", "no_relevant_documents",
+        "retrieval_failed", "unavailable",
+    }
+    if retrieval.status not in expected_status or (retrieval.error and retrieval.accepted):
+        raise ValueError("Shared document retrieval has inconsistent evidence status")
+    for item in retrieval.accepted:
+        if (not isinstance(item, DocumentEvidence) or not isinstance(item.metadata, Mapping)
+                or not item.accepted or item.rejection_reason or item.metadata.get("asset_id") != asset_id
+                or document_provenance_error(item.metadata, item.content)
+                or item.evidence_id != item.metadata.get("chunk_id")
+                or item.scoring_method != DOCUMENT_SCORING_METHOD
+                or isinstance(item.relevance_score, bool)
+                or not isinstance(item.relevance_score, (float, int))
+                or not threshold <= item.relevance_score <= 1):
+            raise ValueError("Shared document retrieval contains invalid evidence")

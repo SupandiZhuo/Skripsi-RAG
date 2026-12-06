@@ -79,7 +79,10 @@ class _FakeVectorStore:
         self.instances[self.name] = self
         _FakeVectorStore.last_instance = self
 
-    def get(self, ids=None, include=None):
+    def get(self, ids=None, include=None, where=None, limit=None):
+        if where is not None:
+            docs = [doc for doc, _ in self.documents if doc.metadata.get("asset_id") == where.get("asset_id")]
+            return {"ids": [doc.metadata["chunk_id"] for doc in docs[:limit]]}
         if ids is not None:
             found = [doc_id.removeprefix("asset:") for doc_id in ids if doc_id.removeprefix("asset:") in self.records]
             return {
@@ -108,6 +111,10 @@ class _FakeVectorStore:
             asset_id = doc_id.removeprefix("asset:")
             self.records[asset_id] = dict(document.metadata)
             self.document_texts[asset_id] = document.page_content
+
+    def add_documents(self, documents, ids):
+        self.update_documents(ids, documents)
+        return ids
 
     def similarity_search_with_relevance_scores(self, query, k=3, filter=None):
         self.search_calls.append({"query": query, "k": k, "filter": filter})
@@ -169,7 +176,7 @@ def test_navigation_has_exactly_three_pages_and_defaults_to_analysis(monkeypatch
     app = _app_test(monkeypatch).run(timeout=60)
 
     assert not app.exception
-    assert app.radio[0].options == [
+    assert app.radio(key="nav_page").options == [
         "Vulnerability Analysis",
         "Asset Inventory",
         "Analysis History",
@@ -189,7 +196,9 @@ def test_asset_list_selection_opens_matching_asset_details(monkeypatch):
     assert not app.exception
     assert app.session_state["inventory_selected_asset_id"] == "SRV-002"
     assert any("Corporate Web Portal" in str(element.value) for element in app.subheader)
-    assert any("Software/CPE Summary" in str(element.value.columns) for element in app.dataframe)
+    assert any("Business Criticality" in element.value.columns for element in app.dataframe)
+    assert any(expander.label == "More fields" and not expander.proto.expanded for expander in app.expander)
+    assert app.checkbox(key="sw_verified_SRV-002")
 
 
 def test_asset_edit_persists_metadata_without_changing_stable_id(monkeypatch):
@@ -250,7 +259,7 @@ def test_unverified_unknown_cpe_can_be_saved_without_losing_source_metadata(monk
     monkeypatch.setitem(ASSETS[1], "is_synthetic", "true")
     app = _app_test(monkeypatch, "Asset Inventory").run(timeout=60)
     app.selectbox(key="inventory_asset_select").select("SRV-002").run(timeout=60)
-    assert any("synthetic/demo" in warning.value for warning in app.warning)
+    assert any("demo data" in warning.value for warning in app.warning)
     app.button(key="sw_save_SRV-002").click().run(timeout=60)
     assert not app.exception
     metadata = _FakeVectorStore.instances["corporate_assets_v2"].records["SRV-002"]
@@ -334,6 +343,27 @@ def _submit_analysis(app):
     return app
 
 
+def _upload_scanner_findings(app, monkeypatch, rows):
+    import streamlit as st
+
+    uploaded = io.BytesIO(csv_bytes(rows, headers=list(finding())
+                                   + ["CWEList", "Parameter", "Description", "Impact", "Recommendation"]))
+    uploaded.name = "grouping-fixture.csv"
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
+    app.run(timeout=60)
+    app.selectbox(key="analysis_asset_select").select("SRV-002").run(timeout=60)
+
+
+def _run_uploaded_report(app):
+    next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
+    assert not app.exception
+    return app.session_state["va_batch"]
+
+
+def _review_queue(app):
+    return next(table.value for table in app.dataframe if "Next Action" in table.value.columns)
+
+
 def test_analysis_uses_selected_asset_document_evidence_and_keeps_result_on_rerun(monkeypatch):
     app, calls, history = _ready_analysis(monkeypatch)
     _submit_analysis(app)
@@ -355,6 +385,8 @@ def test_analysis_uses_selected_asset_document_evidence_and_keeps_result_on_reru
     assert record.provenance["source"] == "Acunetix CSV"
     assert record.evidence["scanner_finding"]["cve_ids"] == ["CVE-2021-44228"]
     assert record.model_output["metric_reasons"]["CR"]["evidence_ids"]
+    rag = next(expander for expander in app.expander if expander.label == "Retrieved Context (RAG)")
+    assert any(caption.value == "Cited in the CVE assessment for CVE-2021-44228." for caption in rag.caption)
     assert "test-key" not in json.dumps(asdict(record))
     store = _FakeVectorStore.instances["organizational_context"]
     assert store.search_calls[0]["filter"] == {"asset_id": "SRV-002"}
@@ -375,7 +407,8 @@ def test_analysis_uses_selected_asset_document_evidence_and_keeps_result_on_reru
     app.button(key="new_analysis").click().run(timeout=60)
     assert not app.exception
     assert app.session_state["analysis_result"] is None
-    assert app.checkbox(key="cloud_consent").value is False
+    assert not any(checkbox.key == "cloud_consent" for checkbox in app.checkbox)
+    assert app.session_state["cloud_consent"] is False
 
 
 def test_cloud_consent_is_explicit_and_blocks_external_calls(monkeypatch):
@@ -383,7 +416,31 @@ def test_cloud_consent_is_explicit_and_blocks_external_calls(monkeypatch):
     next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
     assert not app.exception
     assert not calls["nvd"] and not calls["model"]
-    assert any("consent" in error.value for error in app.error)
+    assert any("consent" in item.value.lower() for item in [*app.error, *app.warning])
+
+
+def test_mixed_report_still_reviews_locally_without_gemini_consent(monkeypatch):
+    import streamlit as st
+
+    app, calls, _ = _ready_analysis(monkeypatch)
+    uploaded = io.BytesIO(csv_bytes([
+        finding(CVEList="CVE-2021-44228"),
+        finding(CVEList='""', Name="Configuration finding"),
+    ]))
+    uploaded.name = "mixed-report.csv"
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
+    app.run(timeout=60)
+    app.selectbox(key="analysis_asset_select").select("SRV-002")
+    next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
+    assert not app.exception
+    assert not calls["nvd"] and not calls["model"]
+    blocked, scanner_only = app.session_state["va_batch"]["cases"]
+    assert blocked["status"] == "blocked"
+    assert {"stage": "privacy", "error_type": "cloud_consent_required"} in blocked["failures"]
+    assert blocked["assessment_source"] == scanner_only["assessment_source"] == "scanner"
+    assert scanner_only["status"] == "no_cve"
+    assert all(case["scanner_review"]["retrieval"]["accepted"] for case in (blocked, scanner_only))
+    assert _review_queue(app)["Next Action"].tolist() == ["Review", "Review"]
 
 
 def test_result_html_escapes_untrusted_model_summary(monkeypatch):
@@ -411,7 +468,10 @@ def test_unmapped_target_is_retained_without_external_calls(monkeypatch):
     next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
     assert not app.exception
     assert not calls["nvd"] and not calls["model"]
-    assert app.session_state["va_batch"]["cases"][0]["status"] == "unmapped_asset"
+    case = app.session_state["va_batch"]["cases"][0]
+    assert case["status"] == "unmapped_asset"
+    assert case["next_action"] == "Map asset"
+    assert "organizational_context" not in _FakeVectorStore.instances
 
 
 def test_upload_change_clears_results_and_requires_new_consent(monkeypatch):
@@ -424,7 +484,8 @@ def test_upload_change_clears_results_and_requires_new_consent(monkeypatch):
     app.run(timeout=60)
     assert not app.exception
     assert app.session_state["va_batch"] is None
-    assert not app.checkbox(key="cloud_consent").value
+    assert not any(checkbox.key == "cloud_consent" for checkbox in app.checkbox)
+    assert app.session_state["cloud_consent"] is False
     assert app.selectbox(key="analysis_asset_select").value == ""
     assert len(calls["model"]) == 1
 
@@ -440,6 +501,8 @@ def test_confirmed_applicability_produces_separate_deterministic_priority(monkey
     assert case["assessment"]["applicability"]["status"] == "Confirmed"
     assert case["assessment"]["deterministic_priority"] in {"P1", "P2", "P3", "P4"}
     assert case["assessment"]["technical_severity"] == "Critical"
+    assert case["next_action"] == "Remediate"
+    assert case["assessment_source"] == "nvd"
     assert len(calls["model"]) == 1
 
 
@@ -455,21 +518,106 @@ def test_locations_export_is_rejected_before_any_external_call(monkeypatch):
     assert not calls["nvd"] and not calls["model"]
 
 
-def test_cveless_report_keeps_scanner_recommendations_without_cloud_calls(monkeypatch):
+def test_cveless_report_builds_review_queue_using_local_rag_without_cloud_calls(monkeypatch):
     app, calls, _ = _ready_analysis(monkeypatch)
     import streamlit as st
-    uploaded = io.BytesIO(csv_bytes([finding(CVEList='""', Recommendation="Set a restrictive policy.")],
-        headers=list(finding()) + ["Recommendation"]))
+    from skripsi_rag import llm_assessment
+
+    def unexpected_provider(*args, **kwargs):
+        pytest.fail("CVE-less review must not call Gemini")
+
+    monkeypatch.setattr(llm_assessment, "_build_llm", unexpected_provider)
+    uploaded = io.BytesIO(csv_bytes([
+        finding(CVEList='""', CWEList="CWE-200", Recommendation="Set a restrictive policy."),
+        finding(CVEList='""', Name="Configuration finding"),
+    ], headers=list(finding()) + ["CWEList", "Recommendation"]))
     uploaded.name = "no-cve.csv"
     monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
     app.run(timeout=60)
+    app.selectbox(key="analysis_asset_select").select("SRV-002")
     app.text_input(key="gemini_api_key").set_value("")
     next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
     assert not app.exception
     assert not calls["nvd"] and not calls["model"]
-    assert app.session_state["va_batch"]["cases"][0]["status"] == "no_cve"
+    cases = app.session_state["va_batch"]["cases"]
+    assert len(cases) == 2
+    assert all(case["status"] == "no_cve" and case["assessment_source"] == "scanner" for case in cases)
+    assert all(case["assessment"] is None and case["scanner_review"]["model_output"] is None for case in cases)
+    assert all(case["scanner_review"]["retrieval"]["accepted"] for case in cases)
+    store = _FakeVectorStore.instances["organizational_context"]
+    assert len(store.search_calls) == 2
+    assert all(call["filter"] == {"asset_id": "SRV-002"} for call in store.search_calls)
+    queue = _review_queue(app)
+    assert queue["CWE"].tolist() == ["CWE-200", ""]
+    assert queue["Next Action"].tolist() == ["Review", "Review"]
+    rag = next(expander for expander in app.expander if expander.label == "Retrieved Context (RAG)")
+    assert rag.proto.expanded
+    assert any(element.value == "Operations handbook" for element in rag.text)
+    assert any("Operational note for SRV-002" in element.value for element in rag.text)
+    assert any(caption.value == "Decision evidence: Asset profile" for caption in rag.caption)
+    assert not any("Cited for the scanner review decision" in caption.value for caption in rag.caption)
     assert any(element.value == "Set a restrictive policy." for element in app.markdown)
-    assert len(app.get("download_button")) == 2
+    assert len(app.get("download_button")) == 3
+
+
+def test_missing_nvd_data_preserves_cve_in_scanner_review_queue(monkeypatch):
+    from skripsi_rag import nvd_client
+
+    app, calls, _ = _ready_analysis(monkeypatch)
+
+    def unavailable(cve_id):
+        calls["nvd"].append(cve_id)
+        return None, "unavailable"
+
+    monkeypatch.setattr(nvd_client, "fetch_cve_from_nvd", unavailable)
+    _submit_analysis(app)
+    assert not app.exception
+    assert calls["nvd"] == ["CVE-2021-44228"] and not calls["model"]
+    case = app.session_state["va_batch"]["cases"][0]
+    assert case["status"] == "nvd_unavailable"
+    assert case["assessment_source"] == "scanner"
+    assert case["scanner_review"]["retrieval"]["accepted"]
+    queue = _review_queue(app)
+    assert queue.iloc[0]["CVE"] == "CVE-2021-44228"
+    assert queue.iloc[0]["Next Action"] == "Review"
+
+
+def test_cveless_local_model_can_cite_asset_documents_in_review(monkeypatch):
+    from skripsi_rag import llm_assessment
+    import streamlit as st
+
+    app, calls, _ = _ready_analysis(monkeypatch)
+    _FakeVectorStore.instances["corporate_assets_v2"].records["SRV-002"]["business_criticality"] = "Medium"
+    review_inputs = []
+
+    def analyze(*, model, scanner, asset_context):
+        review_inputs.append((model, scanner, asset_context))
+        evidence_id = asset_context["retrieved_evidence"][0]["evidence_id"]
+        return {"impact": "material", "reason": "The portal supports business operations.",
+                "evidence_ids": [evidence_id], "verification_needed": "Confirm which component was affected."}
+
+    monkeypatch.setattr(llm_assessment, "_analyze_scanner_review", analyze)
+    uploaded = io.BytesIO(csv_bytes([finding(CVEList='""', Name="Configuration finding", CWEList="CWE-200")],
+                                   headers=list(finding()) + ["CWEList"]))
+    uploaded.name = "scanner-only.csv"
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
+    app.selectbox(key="llm_provider").select("ollama").run(timeout=60)
+    app.selectbox(key="analysis_asset_select").select("SRV-002")
+    next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
+    assert not app.exception
+    assert not calls["nvd"] and not calls["model"]
+    assert len(review_inputs) == 1
+    _, scanner, context = review_inputs[0]
+    assert scanner == {"title": "Configuration finding", "cwe_ids": ["CWE-200"]}
+    assert [entry["metadata"]["asset_id"] for entry in context["retrieved_evidence"]] == ["SRV-002"]
+    review = app.session_state["va_batch"]["cases"][0]["scanner_review"]
+    assert review["review_priority"] == "high"
+    assert review["review_basis"] == "document_evidence"
+    rag = next(expander for expander in app.expander if expander.label == "Retrieved Context (RAG)")
+    assert any(caption.value == "Decision evidence: Retrieved organizational documents" for caption in rag.caption)
+    assert any(caption.value == "Cited for the scanner review decision." for caption in rag.caption)
+    assert review["evidence_ids"] == [context["retrieved_evidence"][0]["evidence_id"]]
+    assert any(element.value == "Confirm which component was affected." for element in app.text)
 
 
 def test_scanner_inventory_conflict_is_reviewable_without_model_inference(monkeypatch):
@@ -506,45 +654,241 @@ def test_multiple_targets_need_individual_mapping_and_show_import_diagnostics(mo
     assert len(app.session_state["va_batch"]["cases"]) == 3
 
 
-def test_inventory_search_filters_real_records_and_add_rejects_duplicate(monkeypatch):
+def test_repeat_detections_group_automatically_and_share_asset_retrieval(monkeypatch):
+    app, calls, _ = _ready_analysis(monkeypatch)
+    scanner_rows = [finding(CVEList="", CWEList="CWE-200", Affects=path, Parameter=parameter)
+                    for path, parameter in [("/one", "first"), ("/two", "second")]]
+    _upload_scanner_findings(app, monkeypatch, scanner_rows)
+
+    assert not any(heading.value == "Suggested review groups" for heading in app.subheader)
+    assert not any(button.key == "va_group_confirm" for button in app.button)
+    assert not any(expander.label == "More actions" for expander in app.expander)
+    batch = _run_uploaded_report(app)
+    group, = batch["groups"]
+    assert group["grouping_status"] == "grouped"
+    assert [item["finding_id"] for item in batch["report"]["findings"]] == group["finding_ids"]
+    assert [(item["affects"], item["parameter"]) for item in batch["report"]["findings"]] == [
+        ("/one", "first"), ("/two", "second"),
+    ]
+    assert len(batch["cases"]) == 2
+    assert _review_queue(app)["Next Action"].tolist() == ["Review"]
+    store = _FakeVectorStore.instances["organizational_context"]
+    assert [call["filter"] for call in store.search_calls] == [{"asset_id": "SRV-002"}]
+    assert not calls["nvd"] and not calls["model"]
+
+
+def test_group_shows_shared_scanner_details_and_collapses_locations(monkeypatch):
+    app, calls, _ = _ready_analysis(monkeypatch)
+    _upload_scanner_findings(app, monkeypatch, [
+        finding(CVEList="", Affects="/one", Parameter="first", Description="Shared description.",
+                Recommendation="Shared recommendation."),
+        finding(CVEList="", Affects="/one", Parameter="second", Description="Shared description.",
+                Recommendation="Shared recommendation."),
+        finding(CVEList="", Affects="/two", Parameter="third", Description="A different observation.",
+                Recommendation="Shared recommendation."),
+    ])
+    batch = _run_uploaded_report(app)
+    assert len(batch["cases"]) == 3
+    assert not {"Finding details", "CVE assessment"} & {widget.label for widget in app.selectbox}
+    notes = next(expander for expander in app.expander if expander.label == "Scanner details")
+    assert [element.value for element in notes.markdown].count("Shared recommendation.") == 1
+    assert [element.value for element in notes.markdown].count("Shared description.") == 1
+    assert any(element.value == "A different observation." for element in notes.markdown)
+    assert {caption.value for caption in notes.caption} == {"Report rows 2, 3", "Report rows 4"}
+    locations = next(table.value for table in app.dataframe if "Parameters" in table.value.columns)
+    assert locations.to_dict("records") == [
+        {"Location": "/one", "Detections": 2, "Parameters": "first, second"},
+        {"Location": "/two", "Detections": 1, "Parameters": "third"},
+    ]
+    original_rows = next(expander for expander in app.expander if expander.label == "Original detection rows")
+    assert len(original_rows.dataframe[0].value) == 3
+    assert sum(expander.label == "Retrieved Context (RAG)" for expander in app.expander) == 1
+    assert not calls["nvd"] and not calls["model"]
+
+
+def test_group_selects_distinct_cve_assessments_instead_of_detections(monkeypatch):
+    app, calls, _ = _ready_analysis(monkeypatch)
+    _upload_scanner_findings(app, monkeypatch, [
+        finding(CVEList="CVE-2021-44228", Affects="/one"),
+        finding(CVEList="CVE-2021-44228", Affects="/two"),
+        finding(CVEList="CVE-2024-1234", Affects="/three"),
+    ])
+    _submit_analysis(app)
+    assert not app.exception
+    assert app.selectbox(key="va_cve_select").options == ["CVE-2021-44228", "CVE-2024-1234"]
+    assert not any(widget.label == "Finding details" for widget in app.selectbox)
+    assert sum(expander.label == "Retrieved Context (RAG)" for expander in app.expander) == 1
+    app.selectbox(key="va_cve_select").select("CVE-2024-1234").run(timeout=60)
+    assert not app.exception
+    assert app.session_state["analysis_record"].cve_id == "CVE-2024-1234"
+    assert len(calls["model"]) == 2
+
+
+def test_optional_split_preserves_detections_and_distinct_checks_with_same_cwe(monkeypatch):
+    app, calls, _ = _ready_analysis(monkeypatch)
+    scanner_rows = [
+        finding(CVEList="", CWEList="CWE-200", Affects="/same", Parameter="first"),
+        finding(CVEList="", CWEList="CWE-200", Affects="/same", Parameter="second"),
+        finding(CVEList="", CWEList="CWE-200", Affects="/different"),
+        finding(CVEList="", CWEList="CWE-200", Affects="/same", ModuleName="different-check"),
+    ]
+    _upload_scanner_findings(app, monkeypatch, scanner_rows)
+    batch = _run_uploaded_report(app)
+    original_ids = [item["finding_id"] for item in batch["report"]["findings"]]
+    original_group = next(group for group in batch["groups"] if len(group["finding_ids"]) == 3)
+    app.selectbox(key="va_group_select").select(original_group["group_id"]).run(timeout=60)
+    more = next(expander for expander in app.expander if expander.label == "More actions")
+    assert not more.proto.expanded
+    more.multiselect(key=f"va_group_split_occurrences_{original_group['group_id']}").set_value(
+        [original_ids[1]]
+    ).run(timeout=60)
+    more = next(expander for expander in app.expander if expander.label == "More actions")
+    more.button(key="va_group_split_selected").click().run(timeout=60)
+    assert not app.exception
+    batch = app.session_state["va_batch"]
+    assert {frozenset(group["finding_ids"]) for group in batch["groups"]} == {
+        frozenset([original_ids[0], original_ids[2]]), frozenset([original_ids[1]]), frozenset([original_ids[3]]),
+    }
+    assert len(_review_queue(app)) == 3
+    assert len(batch["cases"]) == len(original_ids)
+    assert not calls["nvd"] and not calls["model"]
+
+
+@pytest.mark.parametrize(("status", "label"), [
+    ("collection_missing", "Document collection missing"),
+    ("asset_has_no_documents", "No documents for this asset"),
+    ("no_relevant_documents", "No relevant documents"),
+])
+def test_group_queue_labels_document_evidence_limits(monkeypatch, status, label):
+    from chromadb.errors import NotFoundError
+    import langchain_chroma
+
+    app, calls, _ = _ready_analysis(monkeypatch)
+    _upload_scanner_findings(app, monkeypatch, [finding(CVEList="")])
+
+    def build_store(*args, **kwargs):
+        if kwargs.get("collection_name") == "organizational_context" and status == "collection_missing":
+            raise NotFoundError("Organizational context fixture is missing")
+        store = _FakeVectorStore(*args, **kwargs)
+        if store.name == "organizational_context":
+            if status == "asset_has_no_documents":
+                store.documents = [(_document_fixture("SRV-001"), 0.99)]
+            else:
+                store.documents = [(_document_fixture("SRV-002"), 0.05)]
+        return store
+
+    monkeypatch.setattr(langchain_chroma, "Chroma", build_store)
+    batch = _run_uploaded_report(app)
+    case, = batch["cases"]
+    assert case["scanner_review"]["retrieval"]["status"] == status
+    assert batch["groups"][0]["evidence_status"] == status
+    assert not case["scanner_review"]["retrieval"]["accepted"]
+    assert not calls["nvd"] and not calls["model"]
+    assert _review_queue(app)["Evidence Status"].tolist() == [label]
+
+
+def test_inventory_search_filters_real_records(monkeypatch):
     app = _app_test(monkeypatch, "Asset Inventory").run(timeout=60)
     app.text_input(key="inv_search").set_value("10.0.0.20").run(timeout=60)
     assert not app.exception
-    table = app.dataframe[0].value
+    table = next(item.value for item in app.dataframe if "Asset ID" in item.value.columns)
     assert list(table["Asset ID"]) == ["SRV-002"]
-    app.button(key="add_asset").click().run(timeout=60)
-    for field, value in {
-        "asset_id": "SRV-002", "asset_name": "Attempted replacement", "ip_address": "10.0.0.30",
-        "description": "New record", "source": "Manual inventory", "source_reference": "ticket-123",
-    }.items():
-        app.text_input(key=f"new_{field}").set_value(value)
-    next(button for button in app.button if button.label == "Create asset").click().run(timeout=60)
-    assert not app.exception
-    assert any("already exists" in error.value for error in app.error)
-    assert _FakeVectorStore.last_instance.records["SRV-002"]["asset_name"] == "Corporate Web Portal"
 
 
-def test_add_asset_creates_validated_new_record_without_overwriting_inventory(monkeypatch):
+def test_asset_csv_preview_then_import_preserves_blank_fields_and_skips_invalid_rows(monkeypatch):
+    import streamlit as st
+
+    uploaded = io.BytesIO(
+        b"asset_id,asset_name,environment,scan_target\n"
+        b"SRV-003,New service,production,\n"
+        b"SRV-002,Renamed portal,,https://portal.example.test\n"
+        b"SRV-004,,production,\n"
+    )
+    uploaded.name = "assets.csv"
+    monkeypatch.setattr(
+        st, "file_uploader", lambda *args, **kwargs: uploaded if kwargs.get("key") == "asset_csv_upload" else None,
+    )
     app = _app_test(monkeypatch, "Asset Inventory").run(timeout=60)
-    app.button(key="add_asset").click().run(timeout=60)
-    for field, value in {
-        "asset_id": "SRV-003", "asset_name": "New service", "ip_address": "10.0.0.30",
-        "description": "New record", "source": "Manual inventory", "source_reference": "ticket-123",
-    }.items():
-        app.text_input(key=f"new_{field}").set_value(value)
-    next(button for button in app.button if button.label == "Create asset").click().run(timeout=60)
+    records = _FakeVectorStore.instances["corporate_assets_v2"].records
+    app.button(key="import_assets").click().run(timeout=60)
+
     assert not app.exception
-    records = _FakeVectorStore.last_instance.records
+    assert "SRV-003" not in records and records["SRV-002"]["asset_name"] == "Corporate Web Portal"
+    preview = next(item.value for item in app.dataframe if "Action" in item.value.columns)
+    assert preview["Action"].tolist() == ["Add", "Update", "Invalid"]
+    app.button(key="confirm_asset_import").click().run(timeout=60)
+
+    assert not app.exception
     assert records["SRV-003"]["asset_name"] == "New service"
-    assert records["SRV-002"]["asset_name"] == "Corporate Web Portal"
+    assert records["SRV-002"]["asset_name"] == "Renamed portal"
+    assert records["SRV-002"]["environment"] == "production"
+    assert records["SRV-002"]["scan_target"] == "https://portal.example.test"
+    assert records["SRV-002"]["software_inventory_json"] == ASSETS[1]["software_inventory_json"]
+    assert "SRV-004" not in records
     assert len(records) == 3
+
+
+def test_evidence_csv_is_optional_and_writes_only_linked_rows_after_confirmation(monkeypatch):
+    import streamlit as st
+    from skripsi_rag import context_csv
+
+    uploaded = io.BytesIO(
+        b"asset_id,source_reference,last_updated,is_synthetic,content,title\n"
+        b"SRV-002,ops/portal,2026-10-01,true,Portal operates customer service.,Portal scope\n"
+        b"OTHER,ops/unmapped,2026-10-01,true,This asset is missing.,Unknown scope\n"
+    )
+    uploaded.name = "evidence.csv"
+    monkeypatch.setattr(
+        st, "file_uploader", lambda *args, **kwargs: uploaded if kwargs.get("key") == "evidence_csv_upload" else None,
+    )
+    imported = []
+
+    def capture_import(records, asset_ids, **kwargs):
+        imported.extend(record["asset_id"] for record in records)
+        assert "SRV-002" in asset_ids
+
+    monkeypatch.setattr(context_csv, "import_evidence_records", capture_import)
+    app = _app_test(monkeypatch, "Asset Inventory").run(timeout=60)
+    assert not app.exception
+    assert not any(button.key == "confirm_evidence_import" for button in app.button)
+
+    app.button(key="upload_evidence").click().run(timeout=60)
+    assert not app.exception
+    preview = next(item.value for item in app.dataframe if "Source reference" in item.value.columns)
+    assert preview["Status"].tolist() == ["Ready", "Invalid"]
+    assert not imported
+
+    app.button(key="confirm_evidence_import").click().run(timeout=60)
+    assert not app.exception
+    assert imported == ["SRV-002"]
+
+
+def test_scan_target_is_preselected_only_for_a_unique_exact_inventory_match(monkeypatch):
+    import streamlit as st
+
+    target = "https://portal.example.test"
+    monkeypatch.setitem(ASSETS[1], "scan_target", target)
+    app = _app_test(monkeypatch)
+    uploaded = io.BytesIO(csv_bytes([finding(CVEList="", Target=target)]))
+    uploaded.name = "exact-target.csv"
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
+    app.run(timeout=60)
+    assert not app.exception
+    assert app.selectbox(key="analysis_asset_select").value == "SRV-002"
+
+    uploaded = io.BytesIO(csv_bytes([finding(CVEList="", Target=target + "/elsewhere")]))
+    uploaded.name = "different-target.csv"
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
+    app.run(timeout=60)
+    assert not app.exception
+    assert app.selectbox(key="analysis_asset_select").value == ""
 
 
 def test_history_table_separates_priority_applicability_and_supports_delete(monkeypatch):
     app, _, history = _ready_analysis(monkeypatch)
     _submit_analysis(app)
     app.button(key="save_analysis").click().run(timeout=60)
-    app.radio[0].set_value("Analysis History").run(timeout=60)
+    app.radio(key="nav_page").set_value("Analysis History").run(timeout=60)
     assert not app.exception
     table = app.dataframe[0].value
     assert {"Priority", "Investigation Priority", "Applicability", "Base CVSS", "Env CVSS"}.issubset(table.columns)
@@ -577,7 +921,7 @@ def test_history_delete_failure_keeps_the_record_and_shows_feedback(monkeypatch)
     app, _, history = _ready_analysis(monkeypatch)
     _submit_analysis(app)
     app.button(key="save_analysis").click().run(timeout=60)
-    app.radio[0].set_value("Analysis History").run(timeout=60)
+    app.radio(key="nav_page").set_value("Analysis History").run(timeout=60)
 
     def fail_delete(record):
         raise OSError("Synthetic file write failure")

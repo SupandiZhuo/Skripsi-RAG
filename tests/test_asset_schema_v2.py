@@ -20,8 +20,6 @@ from skripsi_rag.asset_schema_v2 import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-V1_CSV = ROOT / "data" / "examples" / "asset_data_v1.csv"
-V2_CSV = ROOT / "data" / "examples" / "asset_data_v2.csv"
 
 V1_COLUMNS = [
     "asset_id",
@@ -34,8 +32,8 @@ V1_COLUMNS = [
 ]
 
 
-def read_v2_rows():
-    return load_assets(str(V2_CSV))
+def read_v2_rows(csv_file):
+    return load_assets(str(csv_file))
 
 
 def valid_row():
@@ -62,12 +60,12 @@ def valid_row():
     }
 
 
-def test_v2_csv_passes_validation():
-    assert validate_csv(str(V2_CSV)) == []
+def test_v2_csv_passes_validation(asset_csv_files):
+    assert validate_csv(str(asset_csv_files["v2"])) == []
 
 
-def test_seven_original_assets_retained():
-    rows = read_v2_rows()
+def test_seven_fixture_assets_retained(asset_csv_files):
+    rows = read_v2_rows(asset_csv_files["v2"])
     assert len(rows) == 7
     assert [row["asset_id"] for row in rows] == [
         "SRV-001", "SRV-002", "SRV-003", "SRV-004",
@@ -75,9 +73,9 @@ def test_seven_original_assets_retained():
     ]
 
 
-def test_v1_fields_preserved_identically():
-    v1 = {row["asset_id"]: row for row in load_assets(str(V1_CSV))}
-    v2 = {row["asset_id"]: row for row in read_v2_rows()}
+def test_v1_fields_preserved_identically(asset_csv_files):
+    v1 = {row["asset_id"]: row for row in load_assets(str(asset_csv_files["v1"]))}
+    v2 = {row["asset_id"]: row for row in read_v2_rows(asset_csv_files["v2"])}
     assert v1.keys() == v2.keys()
     for asset_id, v1_row in v1.items():
         for column in V1_COLUMNS:
@@ -91,8 +89,8 @@ def test_v2_columns_are_superset_of_v1():
         assert column in V2_COLUMNS
 
 
-def test_unknown_fields_not_fabricated():
-    rows = {row["asset_id"]: row for row in read_v2_rows()}
+def test_unknown_fields_not_fabricated(asset_csv_files):
+    rows = {row["asset_id"]: row for row in read_v2_rows(asset_csv_files["v2"])}
     for asset_id in ("SRV-003", "SRV-004", "SRV-005", "SRV-007"):
         row = rows[asset_id]
         for field in ("owner", "vendor", "software_version", "cpe"):
@@ -106,11 +104,11 @@ def test_unknown_fields_not_fabricated():
         assert row["environment"] == "unknown"
 
 
-def test_evidence_based_values_only():
-    rows = {row["asset_id"]: row for row in read_v2_rows()}
-    assert rows["SRV-001"]["internet_exposed"] == "no"   # "terisolasi dari internet"
-    assert rows["SRV-002"]["internet_exposed"] == "yes"  # "menghadap ... internet publik"
-    assert rows["SRV-006"]["software_name"] == "WordPress"  # "Server CMS WordPress"
+def test_evidence_based_values_only(asset_csv_files):
+    rows = {row["asset_id"]: row for row in read_v2_rows(asset_csv_files["v2"])}
+    assert rows["SRV-001"]["internet_exposed"] == "no"
+    assert rows["SRV-002"]["internet_exposed"] == "yes"
+    assert rows["SRV-006"]["software_name"] == "Example CMS"
     # Missing software versions and CPEs must remain unknown.
     for row in rows.values():
         assert row["software_version"] == "unknown"
@@ -118,8 +116,8 @@ def test_evidence_based_values_only():
         assert row["vendor"] == "unknown"
 
 
-def test_rows_flagged_as_synthetic():
-    for row in read_v2_rows():
+def test_rows_flagged_as_synthetic(asset_csv_files):
+    for row in read_v2_rows(asset_csv_files["v2"]):
         assert row["is_synthetic"] == "true"
         assert row["source"] == "synthetic_sample"
         assert row["schema_version"] == "2.0"
@@ -173,9 +171,9 @@ def test_invalid_schema_version_rejected():
     assert any("'schema_version'" in e for e in errors)
 
 
-def test_wrong_header_rejected(tmp_path):
+def test_wrong_header_rejected(tmp_path, asset_csv_files):
     bad = tmp_path / "bad_header.csv"
-    rows = read_v2_rows()
+    rows = read_v2_rows(asset_csv_files["v2"])
     header = [c for c in V2_COLUMNS if c != "vendor"]  # Missing columns must fail schema validation.
     with open(bad, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -186,9 +184,9 @@ def test_wrong_header_rejected(tmp_path):
     assert any("missing column(s): vendor" in e for e in errors)
 
 
-def test_duplicate_asset_id_rejected(tmp_path):
+def test_duplicate_asset_id_rejected(tmp_path, asset_csv_files):
     dup = tmp_path / "dup.csv"
-    rows = read_v2_rows()
+    rows = read_v2_rows(asset_csv_files["v2"])
     with open(dup, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(V2_COLUMNS)

@@ -5,7 +5,6 @@ from langchain_huggingface import HuggingFaceEmbeddings
 import argparse
 import hashlib
 import json
-import os
 from typing import Any, Mapping
 
 from skripsi_rag.rag_retrieval import (
@@ -14,23 +13,21 @@ from skripsi_rag.rag_retrieval import (
 
 from skripsi_rag.asset_schema_v2 import UNKNOWN, V2_COLUMNS, load_assets, validate_csv
 
-CSV_FILE = os.path.join("data", "examples", "asset_data_v1.csv")
 CHROMA_PERSIST_DIR = "./chroma_db"
 COLLECTION_NAME = "corporate_assets"
 
 # Keep v2 assets separate so legacy ingestion remains unaffected.
-CSV_FILE_V2 = os.path.join("data", "examples", "asset_data_v2.csv")
 COLLECTION_NAME_V2 = "corporate_assets_v2"
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 
-def ingest_to_chromadb():
+def ingest_to_chromadb(csv_file: str):
     print("Memulai proses data ingestion ke ChromaDB...")
 
     try:
-        df = pd.read_csv(CSV_FILE)
-        print(f"Berhasil membaca {len(df)} baris data dari {CSV_FILE}")
+        df = pd.read_csv(csv_file)
+        print(f"Berhasil membaca {len(df)} baris data dari {csv_file}")
     except FileNotFoundError:
-        print(f"Error: File {CSV_FILE} tidak ditemukan.")
+        print(f"Error: File {csv_file} tidak ditemukan.")
         return
 
     documents = []
@@ -131,7 +128,7 @@ def build_v2_document(row: Mapping[str, Any]) -> Document:
 
 
 def ingest_v2_to_chromadb(
-    csv_file: str = CSV_FILE_V2,
+    csv_file: str,
     collection_name: str = COLLECTION_NAME_V2,
     persist_directory: str = CHROMA_PERSIST_DIR,
     embeddings: Any = None,
@@ -289,8 +286,21 @@ def ingest_context_to_chromadb(
     obsolete chunks only for documents present in this batch, then reads back
     exact content/provenance. Never writes either asset collection.
     """
-    records = load_context_jsonl(jsonl_file)
-    documents = [document for record in records for document in build_context_documents(record)]
+    return ingest_context_records(load_context_jsonl(jsonl_file), persist_directory, embeddings)
+
+
+def ingest_context_records(records, persist_directory: str = CHROMA_PERSIST_DIR, embeddings: Any = None):
+    """Index validated source records and verify the resulting document chunks."""
+    documents_by_source = {}
+    for record in records:
+        chunks = build_context_documents(record)
+        key = (record["asset_id"], record["source_id"], record["document_id"])
+        if key in documents_by_source:
+            raise ValueError("Duplicate asset/source/document key")
+        documents_by_source[key] = chunks
+    if not documents_by_source:
+        raise ValueError("No document records to import")
+    documents = [chunk for chunks in documents_by_source.values() for chunk in chunks]
     if embeddings is None:
         embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
     store = Chroma(
@@ -302,15 +312,11 @@ def ingest_context_to_chromadb(
     if (store._collection.metadata or {}).get("hnsw:space") != "cosine":
         raise ValueError("Existing organizational context collection is not cosine; refusing incompatible scores")
     stale_ids = []
-    for record in records:
+    for (asset_id, source_id, document_id), chunks in documents_by_source.items():
         existing = store.get(where={"$and": [
-            {"asset_id": record["asset_id"]}, {"source_id": record["source_id"]},
-            {"document_id": record["document_id"]},
+            {"asset_id": asset_id}, {"source_id": source_id}, {"document_id": document_id},
         ]}, include=["metadatas"])
-        current_ids = {doc.metadata["chunk_id"] for doc in documents
-                       if doc.metadata["asset_id"] == record["asset_id"]
-                       and doc.metadata["source_id"] == record["source_id"]
-                       and doc.metadata["document_id"] == record["document_id"]}
+        current_ids = {chunk.metadata["chunk_id"] for chunk in chunks}
         stale_ids.extend(doc_id for doc_id in existing.get("ids", []) if doc_id not in current_ids)
     ids = [doc.metadata["chunk_id"] for doc in documents]
     store.add_documents(documents=documents, ids=ids)
@@ -331,16 +337,17 @@ def ingest_context_to_chromadb(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Ingest asset CSVs or attributed organizational context JSONL")
-    mode = parser.add_mutually_exclusive_group()
+    mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--v2", action="store_true", help="Ingest the Schema v2 asset CSV")
+    mode.add_argument("--legacy", action="store_true", help="Ingest a legacy Schema v1 asset CSV")
     mode.add_argument("--context-jsonl", metavar="PATH", help="Ingest organizational documents, not asset rows")
     mode.add_argument("--orion-package", metavar="DIRECTORY", help="Import Orion demo assets, software and baseline documents")
-    parser.add_argument("--asset-csv", metavar="PATH", help="Schema v2 CSV path (requires --v2)")
+    parser.add_argument("--asset-csv", metavar="PATH", help="Asset CSV path (required by --v2 or --legacy)")
     parser.add_argument("--validate-only", action="store_true", help="Validate context JSONL or Orion package without database writes or model downloads")
     parser.add_argument("--persist-directory", default=CHROMA_PERSIST_DIR)
     args = parser.parse_args(argv)
-    if args.asset_csv and not args.v2:
-        parser.error("--asset-csv requires --v2")
+    if (args.v2 or args.legacy) != bool(args.asset_csv):
+        parser.error("--v2 and --legacy require an explicit --asset-csv PATH")
     if args.validate_only and not (args.context_jsonl or args.orion_package):
         parser.error("--validate-only requires --context-jsonl or --orion-package")
     if args.orion_package:
@@ -361,11 +368,11 @@ def main(argv=None):
             store = ingest_context_to_chromadb(args.context_jsonl, persist_directory=args.persist_directory)
             print(f"Organizational context ingestion verified in '{CONTEXT_COLLECTION_NAME}' ({store._collection.count()} chunks total).")
     elif args.v2:
-        ingest_v2_to_chromadb(csv_file=args.asset_csv or CSV_FILE_V2, persist_directory=args.persist_directory)
+        ingest_v2_to_chromadb(csv_file=args.asset_csv, persist_directory=args.persist_directory)
     else:
         if args.persist_directory != CHROMA_PERSIST_DIR:
-            parser.error("Custom --persist-directory requires --v2 or --context-jsonl")
-        ingest_to_chromadb()
+            parser.error("Custom --persist-directory is unavailable with --legacy")
+        ingest_to_chromadb(args.asset_csv)
 
 
 if __name__ == "__main__":

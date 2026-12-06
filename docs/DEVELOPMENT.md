@@ -48,7 +48,8 @@ Docker installs the package without editable mode after copying its sources.
 Review the staged file list and diff. Private VA reports, the Orion source
 package, provider credentials/config, `.env`, model/database files, assessment
 history, local exports, build metadata and caches are excluded by `.gitignore`.
-Only the synthetic inventory under `data/examples/` is intended as public data.
+Demo inventories and Orion inputs live under `data/private/`. Schema tests create
+their own temporary fixtures.
 The repository does not grant permission to redistribute company source data.
 
 ```powershell

@@ -329,3 +329,74 @@ def test_document_retrieval_refuses_wrong_collection_or_scoring_space():
     assert not store.calls
 
 
+
+
+
+@pytest.mark.parametrize("existing, expected", [
+    ([], "asset_has_no_documents"), (["present-id"], "no_relevant_documents"),
+])
+def test_group_retrieval_distinguishes_scoped_document_presence(existing, expected):
+    from skripsi_rag.rag_retrieval import retrieve_group_context
+
+    class Store(ScoredStore):
+        def get(self, *, where, limit, include):
+            assert where == {"asset_id": "TEST-A"}
+            assert limit == 1 and include == []
+            return {"ids": existing}
+
+    store = Store([])
+    result = retrieve_group_context(store, "q", "TEST-A", top_k=3, relevance_threshold=0.15)
+    assert result.status == result.to_dict()["status"] == expected
+    assert not result.accepted
+    assert len(store.calls) == 1
+
+
+def test_group_retrieval_reuses_exact_scoped_evidence_for_cve_and_scanner_review():
+    from skripsi_rag.llm_assessment import run_scanner_review
+    from skripsi_rag.pipeline import run_assessment
+    from skripsi_rag.rag_retrieval import retrieve_group_context
+
+    doc = build_context_documents(record())[0]
+    other = build_context_documents(record(document_id="other-policy", asset_id="OTHER",
+                                            content="Unrelated confidential test text."))[0]
+    store = ScoredStore([(doc, 0.9), (other, 0.8)])
+    asset = {"asset_id": "TEST-A", "business_criticality": "High"}
+    retrieved = retrieve_group_context(store, "shared query", "TEST-A", top_k=3, relevance_threshold=0.15)
+    nvd = {"cve_id": "CVE-2024-1234", "description": "test finding",
+           "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+    result = run_assessment(nvd, asset, provider="ollama", document_retrieval=retrieved,
+                            analyzer=lambda **_: assessment(doc.metadata["chunk_id"]))
+    review = run_scanner_review({"name": "test finding"}, asset, document_retrieval=retrieved)
+    assert len(store.calls) == 1
+    assert result["context_basis"] == "document_evidence"
+    assert result["main_test_set_eligible"] is False
+    assert result["retrieval"]["status"] == review["retrieval"]["status"] == "available"
+    assert "Unrelated confidential test text." not in json.dumps(retrieved.to_dict())
+    assert {item["evidence_id"] for item in result["model_input"]["asset_context"]["retrieved_evidence"]} == {
+        doc.metadata["chunk_id"],
+    }
+
+
+def test_group_retrieval_reports_missing_collection_and_direct_profile_fallback():
+    from skripsi_rag.llm_assessment import run_scanner_review
+    from skripsi_rag.pipeline import run_assessment
+    from skripsi_rag.rag_retrieval import retrieve_group_context
+
+    retrieved = retrieve_group_context(None, "q", "TEST-A", top_k=3, relevance_threshold=0.15,
+                                       context_status="collection_missing")
+    nvd = {"cve_id": "CVE-2024-1234", "description": "test finding",
+           "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+    asset = {"asset_id": "TEST-A", "business_criticality": "High"}
+    result = run_assessment(nvd, asset, provider="ollama", document_retrieval=retrieved,
+                            analyzer=lambda **_: assessment())
+    review = run_scanner_review({"name": "test finding"}, asset, document_retrieval=retrieved)
+    for active in (result, review):
+        assert active["retrieval"]["status"] == "collection_missing"
+        assert active["context_basis"] == "asset_profile"
+        assert "asset_profile_fallback" in active["warnings"]
+        assert not active["retrieval"]["accepted"]
+    assert result["computed_environmental_score"] is not None
+    wrong_asset = run_assessment(nvd, {"asset_id": "OTHER"}, provider="ollama", document_retrieval=retrieved,
+                                 analyzer=lambda **_: pytest.fail("wrong-scope context must not reach model"))
+    assert wrong_asset["status"] == "failed"
+    assert wrong_asset["failures"][0]["stage"] == "retrieval"

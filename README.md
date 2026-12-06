@@ -1,32 +1,36 @@
 # Context-Aware Vulnerability Assessment — NVD + RAG
 
 S1 thesis prototype for contextual triage of **existing Acunetix Vulnerabilities
-CSV reports**. The application combines NVD technical data with organizational
-asset evidence from ChromaDB, uses Gemini to interpret CR/IR/AR, and calculates
-numerical CVSS scores with deterministic code.
+CSV reports**. The application retrieves organizational asset evidence from
+ChromaDB and gives each review item a next action. A supported NVD baseline
+also enables model-assisted CR/IR/AR assessment and deterministic CVSS scoring.
 
-This is a single-user research prototype. The public asset examples are
-synthetic; private company records and live test results are not included in Git.
+This is a single-user research prototype. Demo and Orion assets are synthetic
+and stay in the Git-ignored local input folder alongside any approved test data.
 
 ## Assessment workflow
 
 ```text
 Acunetix Vulnerabilities CSV
-  → validate findings and confirm target-to-asset mapping
-  → extract explicit CVE identifiers and retrieve NVD CVSS v3.1 data
-  → check CPE applicability against the installed-software inventory
-  → retrieve attributed organizational documents for the selected asset
-  → schema-validated CR / IR / AR, reasons, citations and remediation
-  → deterministic Environmental CVSS and organizational priority rubric
-  → review, export and assessment history
+  → validate findings and confirm the business service for each scan target
+  → group mapped detections automatically
+  → retrieve organizational documents once per review item
+  → check applicability and calculate Environmental CVSS for supported CVEs
+    or review the scanner detections against asset evidence
+  → review next actions, confirm evidence, and save decisions by group
+  → export review items and detections as separate CSVs, with evidence as JSON
 ```
 
-**Technical Severity and Organizational Priority are separate outputs.** NVD
-provides the technical baseline. The model does not invent numerical CVSS scores
-or change Base metrics. Unknown applicability produces investigation priority
-and a provisional contextual score; it does not authorize remediation priority.
-CVE-less findings, unsupported vectors, missing evidence and failures remain
-visible. The application does not initiate scans or call the scanner API.
+Groups use the mapped asset, scan target, Acunetix module, and finding name.
+If detections need different fixes, open **More actions** in the review item
+to split the group. CWE is a category. Each distinct CVE retains its own
+Technical Severity, CVSS scores, applicability, and Organizational Priority.
+
+Findings without a usable NVD baseline can receive scanner-based review with
+asset evidence. Unknown applicability can lead to an investigation priority and
+a provisional Environmental CVSS score. Results identify synthetic profiles and
+show whether retrieval found relevant documents or document evidence was
+unavailable.
 
 ## Quick start
 
@@ -36,28 +40,27 @@ the repository root on Windows:
 
 ```powershell
 uvx --from uv==0.13.8 uv sync --locked
-.\.venv\Scripts\python.exe scripts/ingest_assets.py --v2
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Skip ingestion when your database is already initialized. The `--v2` command
-loads only the public synthetic inventory; document-RAG assessment additionally
-requires authorized organizational context. For the local Orion package, custom
-sources, Docker, Linux commands and runtime configuration, see [Setup](docs/SETUP.md).
-Enter the Gemini API key in UI Settings and provide cloud consent before a live
-assessment. Alternatively, select the **ollama** provider in Settings to run the
-assessment with a local Ollama model: organizational context never leaves the
-machine and no cloud consent is required. Open
-[http://localhost:8501](http://localhost:8501).
+In **Asset Inventory**, use **Import assets** to preview and upload the asset CSV.
+Add documents for those assets with the optional **Upload evidence** action.
+A fresh deployment starts with an empty inventory. Orion, demo inventories,
+and organizational evidence are local inputs in `data/private/`. See the
+[setup guide](docs/SETUP.md) for manual imports.
+When Gemini is selected, enter the API key in Settings and grant cloud consent
+to enable NVD enrichment for mapped CVEs. If consent or the key is missing,
+those findings go to scanner-based review and the batch continues. Select
+**ollama** for local model assessments. Scanner-based review uses local
+retrieval and rules, with optional model assistance through Ollama.
+Open [http://localhost:8501](http://localhost:8501).
 
-With Docker Desktop/Engine and Compose, an inventory-only demo is:
+To start with Docker:
 
 ```powershell
-docker compose run --rm --build app python scripts/ingest_assets.py --v2
-docker compose up -d app
+docker compose up -d --build app
 ```
 
-The private-package initialization command is documented in [Setup](docs/SETUP.md).
 Docker uses persistent volumes for ChromaDB, history, NVD snapshots and model
 files. It does not copy private inputs or existing native state into the image.
 
@@ -69,8 +72,7 @@ src/skripsi_rag/          Application UI and assessment/asset/RAG/VA modules
 scripts/                  Command-line entry points
 evaluation/               UI-independent research runners and metrics
 tests/                    Offline regression tests and public-fixture references
-data/examples/            Public synthetic asset inventories
-data/private/             Local authorized inputs (ignored by Git)
+data/private/             Manual import data and local archive (ignored by Git)
 docs/                     Setup, usage, methodology and research boundaries
 requirements/             Generated runtime/dev dependency exports
 Dockerfile, compose.yaml  Container configuration
@@ -79,9 +81,9 @@ pyproject.toml, uv.lock   Python package configuration and dependency lock
 
 The `skripsi_rag` package contains `ui.py`, `pipeline.py`, `nvd_client.py`,
 `llm_assessment.py`, `rag_retrieval.py`, `cvss_engine.py`, the active
-`organizational_priority.py` rubric, asset/schema/ingestion helpers, VA import and
-batch helpers, and history persistence. `legacy_priority_rubric.py` contains the
-older policy used for baseline comparisons.
+`organizational_priority.py` rubric, asset/schema/ingestion helpers, VA import,
+grouping and batch helpers, and history persistence. `legacy_priority_rubric.py`
+contains the older policy used for baseline comparisons.
 
 ## Documentation
 

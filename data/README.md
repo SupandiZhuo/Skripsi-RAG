@@ -1,17 +1,19 @@
 # Data layout
 
-- `examples/`: public, synthetic asset CSVs supplied with the prototype. The v1
-  file was originally named `asset_data.csv`; its contents and provenance were
-  preserved during the move.
-- `private/`: local input only, excluded from Git and Docker build contexts.
-  Place the authorized Orion package in `private/orion/`, VA CSV exports in
-  `private/va-reports/`, and optional local provider settings in
-  `private/tooling/`. These directories are not part of a GitHub clone.
-- `assessment_history.json` and `va_live_test_results/`: local generated results,
-  also excluded from Git. They can contain target locations and organizational
-  evidence; the source CSVs and company records are not public examples.
+Everything under `data/` except this guide is local. Git ignores it, and the
+Docker build excludes the entire directory. A fresh checkout has no inventories
+or organizational documents.
 
-The existing local inputs have been moved without changing file contents. The
-application's existing `chroma_db/`, NVD cache and history locations are unchanged.
-Do not force-add private inputs, database files, model files, credentials or live
-test exports to Git. Distribute authorized data separately from the code.
+| Local files | Asset Inventory import | Optional Upload evidence |
+| --- | --- | --- |
+| `private/manual-import/demo/` | `01_demo_asset_inventory.csv` | `02_demo_organizational_evidence.csv` |
+| `private/manual-import/orion/` | `03_orion_baseline_inventory.csv` | `04_orion_baseline_evidence.csv` |
+| `private/manual-import/orion/` synthetic scenarios | `05_orion_synthetic_inventory.csv` | `06_orion_synthetic_evidence.csv` |
+
+Choose one pair for a test, preview the inventory, and confirm the asset
+import before uploading evidence. The earlier v1 and v2 demos live beside the
+demo pair. Orion source files and the original archive live beside the Orion
+pairs. Keep separate raw VA exports under `private/va-reports/`.
+
+`private/archive/` holds superseded implementation and validation notes.
+The app writes local service mappings and review history under `data/`.

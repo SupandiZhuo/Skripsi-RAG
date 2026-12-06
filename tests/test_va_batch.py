@@ -3,7 +3,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from skripsi_rag.va_batch import run_va_batch, batch_rows
+from skripsi_rag.va_batch import run_va_batch, batch_rows, group_rows, occurrence_rows
+from skripsi_rag.va_grouping import suggest_groups
 from skripsi_rag.va_import import parse_acunetix_csv
 from test_va_import import csv_bytes, finding
 
@@ -28,12 +29,16 @@ def test_dedup_retains_occurrences_and_keeps_targets_components_assets_separate(
     assert all(row["Priority"] is None for row in batch_rows(batch))
 
 
-def test_consent_blocks_all_network_calls():
-    fetcher = Mock()
-    with pytest.raises(ValueError, match="consent"):
-        run_va_batch(parse_acunetix_csv(csv_bytes([finding()])), {finding()["Target"]: "A"}, ASSETS,
-                     fetcher=fetcher)
+def test_consent_blocks_nvd_and_keeps_scanner_review():
+    fetcher, assessor = Mock(), Mock()
+    report = parse_acunetix_csv(csv_bytes([finding(), finding(CVEList='""')]))
+    batch = run_va_batch(report, {finding()["Target"]: "A"}, ASSETS,
+                         fetcher=fetcher, assessor=assessor)
+    assert [case["status"] for case in batch["cases"]] == ["blocked", "no_cve"]
+    assert batch["cases"][0]["failures"][0] == {"stage": "privacy", "error_type": "cloud_consent_required"}
+    assert all(case["assessment_source"] == "scanner" and case["scanner_review"] for case in batch["cases"])
     fetcher.assert_not_called()
+    assessor.assert_not_called()
 
 
 def test_no_cve_and_false_positive_can_be_processed_without_cloud_calls():
@@ -127,3 +132,106 @@ def test_fetch_failure_is_cached_and_does_not_expose_exception_text():
     assert all(case["status"] == "nvd_unavailable" for case in batch["cases"])
     assert all(case["failures"][0]["exception_class"] == "RuntimeError" for case in batch["cases"])
     assert "do-not-export" not in str(batch)
+
+
+def test_unsupported_vector_uses_scanner_review_and_preserves_cve():
+    report = parse_acunetix_csv(csv_bytes([finding()]))
+    assessor = Mock()
+    scanner_reviewer = Mock(return_value={
+        "status": "review_ready", "review_priority": "normal",
+        "review_reason": "The mapped asset profile supports normal review urgency.",
+    })
+    batch = run_va_batch(report, {finding()["Target"]: "A"}, ASSETS, cloud_consent=True,
+                         fetcher=lambda cve: ({**NVD, "vector_string": "CVSS:3.0/AV:N"}, "ok"),
+                         assessor=assessor, scanner_reviewer=scanner_reviewer)
+    case, = batch["cases"]
+    assert case["status"] == "unsupported_or_missing_nvd_cvss"
+    assert case["cve_id"] == NVD["cve_id"]
+    assert case["next_action"] == "Review"
+    assert case["assessment_source"] == "scanner"
+    assert case["assessment"] is None
+    assessor.assert_not_called()
+    scanner_reviewer.assert_called_once()
+    row, = batch_rows(batch)
+    assert row["Assessment Source"] == "Acunetix"
+    assert row["Technical Severity"] is None
+    assert row["Environmental CVSS"] is None
+    assert row["Priority"] is None
+    assert row["Review Priority"] == "normal"
+
+
+def test_scanner_review_reuses_identical_inputs_and_retains_occurrences():
+    report = parse_acunetix_csv(csv_bytes([finding(CVEList='""'), finding(CVEList='""', Affects="/two")]))
+    scanner_reviewer = Mock(return_value={"status": "needs_evidence"})
+    batch = run_va_batch(report, {finding()["Target"]: "A"}, ASSETS, scanner_reviewer=scanner_reviewer)
+    assert len(batch["cases"]) == 2
+    assert len({case["finding_id"] for case in batch["cases"]}) == 2
+    assert all(case["next_action"] == "Collect evidence" for case in batch["cases"])
+    scanner_reviewer.assert_called_once()
+
+
+def test_missing_gemini_key_keeps_scanner_review_without_a_lookup():
+    report = parse_acunetix_csv(csv_bytes([finding()]))
+    fetcher = Mock()
+    batch = run_va_batch(report, {finding()["Target"]: "A"}, ASSETS, cloud_consent=True, fetcher=fetcher)
+    case, = batch["cases"]
+    assert case["status"] == "blocked"
+    assert case["failures"][0] == {"stage": "model", "error_type": "api_key_required"}
+    assert case["scanner_review"]
+    fetcher.assert_not_called()
+
+
+def test_grouped_queue_holds_unconfirmed_repeats_and_retains_all_occurrences():
+    report = parse_acunetix_csv(csv_bytes([finding(CVEList=""), finding(CVEList="", Affects="/two")]))
+    reviewer = Mock()
+    batch = run_va_batch(report, {finding()["Target"]: "A"}, ASSETS, grouped=True, scanner_reviewer=reviewer)
+
+    assert [row["Next Action"] for row in group_rows(batch)] == ["Confirm or split"]
+    assert group_rows(batch)[0]["Detections"] == 2
+    assert group_rows(batch)[0]["Evidence Status"] == "not_checked"
+    assert [row["Location"] for row in occurrence_rows(batch)] == ["/one", "/two"]
+    reviewer.assert_not_called()
+
+
+def test_confirmed_group_shares_retrieval_across_distinct_cves_and_scanner_fallback(monkeypatch):
+    from skripsi_rag import rag_retrieval
+
+    report = parse_acunetix_csv(csv_bytes([
+        finding(CVEList="CVE-2024-1234,CVE-2024-5678"),
+        finding(CVEList="", Affects="/two"),
+    ]))
+    mapping = {finding()["Target"]: "A"}
+    group, = suggest_groups(report, mapping)
+    retriever = Mock(wraps=rag_retrieval.retrieve_group_context)
+    monkeypatch.setattr(rag_retrieval, "retrieve_group_context", retriever)
+    assessor = Mock(return_value={"status": "needs_verification", "applicability": {"status": "Unknown"}})
+    reviewer = Mock(return_value={"status": "review_ready", "review_priority": "normal", "review_reason": "Asset profile"})
+    batch = run_va_batch(report, mapping, ASSETS, grouped=True, confirmed_groups=[group["group_id"]],
+                         context_status="collection_missing", provider="ollama", assessor=assessor,
+                         scanner_reviewer=reviewer, fetcher=lambda cve: ({**NVD, "cve_id": cve}, "ok"))
+
+    retriever.assert_called_once()
+    retrieval = reviewer.call_args.kwargs["document_retrieval"]
+    assert all(call.kwargs["document_retrieval"] is retrieval for call in assessor.call_args_list)
+    assert [call.args[0]["cve_id"] for call in assessor.call_args_list] == ["CVE-2024-1234", "CVE-2024-5678"]
+    assert [case["assessment_source"] for case in batch["cases"]] == ["nvd", "nvd", "scanner"]
+    row, = group_rows(batch)
+    assert row["Evidence Status"] == "collection_missing"
+    assert row["Next Action"] == "Review assessments"
+    assert len(occurrence_rows(batch)) == 2
+    assert all(item["Group ID"] == group["group_id"] for item in occurrence_rows(batch))
+
+
+def test_group_split_retrieves_separately_and_retains_both_detections(monkeypatch):
+    from skripsi_rag import rag_retrieval
+
+    report = parse_acunetix_csv(csv_bytes([finding(CVEList=""), finding(CVEList="", Affects="/two")]))
+    mapping = {finding()["Target"]: "A"}
+    parent, = suggest_groups(report, mapping)
+    retrieval = Mock(wraps=rag_retrieval.retrieve_group_context)
+    monkeypatch.setattr(rag_retrieval, "retrieve_group_context", retrieval)
+    result = run_va_batch(report, mapping, ASSETS, grouped=True,
+                         group_splits={parent["group_id"]: [[item] for item in parent["finding_ids"]]})
+    assert retrieval.call_count == 2
+    assert [row["Detections"] for row in group_rows(result)] == [1, 1]
+    assert len({row["Group ID"] for row in occurrence_rows(result)}) == 2

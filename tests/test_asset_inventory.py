@@ -6,7 +6,6 @@ Integration tests ingest fresh temporary collections with dummy embeddings.
 Run: python -m pytest tests/test_asset_inventory.py -q
 """
 
-from pathlib import Path
 
 import pytest
 from langchain_chroma import Chroma
@@ -101,9 +100,9 @@ def test_collect_asset_cpes_skips_invalid_and_unknown():
 
 
 @pytest.fixture
-def vector_store(tmp_path):
+def vector_store(tmp_path, asset_csv_files):
     return ingest_v2_to_chromadb(
-        csv_file=str(Path(__file__).resolve().parents[1] / "data" / "examples" / "asset_data_v2.csv"),
+        csv_file=str(asset_csv_files["v2"]),
         collection_name=COLLECTION_NAME_V2,
         persist_directory=str(tmp_path),
         embeddings=DummyEmbeddings(),
@@ -168,7 +167,7 @@ def test_collect_asset_cpes_from_temporary_asset_with_inventory(vector_store):
     assert "cpe:2.3:a:testvendor:testapp:1.0.0:*:*:*:*:*:*:*" in cpes
 
 
-def test_legacy_corporate_assets_collection_untouched(tmp_path):
+def test_legacy_corporate_assets_collection_untouched(tmp_path, asset_csv_files):
     legacy = Chroma(
         collection_name=COLLECTION_NAME,
         persist_directory=str(tmp_path),
@@ -177,7 +176,7 @@ def test_legacy_corporate_assets_collection_untouched(tmp_path):
     legacy.add_texts(["Legacy fixture asset"], metadatas=[{"asset_id": "LEGACY-001"}], ids=["legacy:001"])
     before = legacy.get(include=["metadatas", "documents", "embeddings"])
     current = ingest_v2_to_chromadb(
-        csv_file=str(Path(__file__).resolve().parents[1] / "data" / "examples" / "asset_data_v2.csv"),
+        csv_file=str(asset_csv_files["v2"]),
         persist_directory=str(tmp_path), collection_name=COLLECTION_NAME_V2,
         embeddings=DummyEmbeddings(),
     )

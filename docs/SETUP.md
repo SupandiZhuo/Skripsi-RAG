@@ -15,24 +15,11 @@ Python when necessary, creates `.venv`, and installs the project in editable mod
 uvx --from uv==0.13.8 uv sync --locked
 ```
 
-To use the local Orion package, place its original subfolders under
-`data/private/orion/`, then initialize once:
+Start Streamlit:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/ingest_assets.py --orion-package ./data/private/orion --validate-only
-.\.venv\Scripts\python.exe scripts/ingest_assets.py --orion-package ./data/private/orion
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
-
-Skip ingestion if the database is already initialized. Re-importing the package
-upserts the supplied Orion IDs and can overwrite manual edits to those records.
-It validates asset schema, software references, catalog hashes, source attribution
-and primary asset/document mappings before writing. Proposed cross-asset links,
-synthetic S01/S02 scenarios and evaluation labels are excluded.
-
-Without the private package, the public example inventory can be initialized
-using `scripts/ingest_assets.py --v2`. Document RAG still requires an authorized
-context corpus; the inventory alone is not document evidence.
 
 Use `.venv/bin/python` instead of `.\.venv\Scripts\python.exe` on Linux. No
 PowerShell activation script is required. The first embedding-model download
@@ -43,30 +30,17 @@ explicit cloud consent is required for live assessments.
 
 Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) with
 Linux containers and Compose, or use Docker Engine/Compose on Linux with daemon
-access. The source package is private and is not included in the image or GitHub
-repository. Put it in `data/private/orion/`, or configure `ORION_PACKAGE_PATH` in
-a local `.env` copied from `.env.example`.
+access.
 
 ```powershell
-docker compose --profile setup run --rm --build init
-docker compose up -d app
+docker compose up -d --build app
 ```
 
-Open [http://localhost:8501](http://localhost:8501). The one-time `init` service
-mounts the package read-only and shares the four named volumes with the app:
-ChromaDB, history/data, NVD snapshots and HuggingFace model cache. Normal app
-restarts do not re-ingest data. Native runtime state is separate from Docker
-volumes and is not baked into the image. The app runs as a non-root user and
-publishes its port on localhost only.
-
-For an inventory-only demo without the private package:
-
-```powershell
-docker compose run --rm --build app python scripts/ingest_assets.py --v2
-docker compose up -d app
-```
-
-This demo still needs organizational documents before document-RAG assessment.
+Open [http://localhost:8501](http://localhost:8501). Fresh volumes start with
+an empty inventory. Compose retains ChromaDB, review history, NVD snapshots,
+and model caches across restarts. The image contains application code and
+configuration. Orion, demo CSVs, and local runtime data stay outside the build
+context. The app runs as a non-root user and binds to localhost.
 
 ```powershell
 docker compose logs -f app
@@ -77,6 +51,21 @@ docker compose down
 8501. `GEMINI_MODEL` optionally changes the model default. API keys are entered in
 the UI and are not part of the image or Compose configuration. Rebuild after
 code changes with `docker compose up -d --build app`.
+
+## Manual asset import
+
+1. Open **Asset Inventory → Import assets**, choose a CSV, review the preview,
+   and click **Import assets** to write the rows.
+2. For a local demo, choose `data/private/manual-import/demo/01_demo_asset_inventory.csv`.
+   For Orion baseline testing, choose `data/private/manual-import/orion/03_orion_baseline_inventory.csv`.
+   These paths exist only in checkouts where the files were supplied.
+3. For document RAG, use **Upload evidence** after importing the matching asset
+   CSV. See the [local data layout](../data/README.md) for the paired evidence files.
+
+For an independent local Docker inventory test, put new volume names for
+`chroma-data` and `app-data` in the ignored `compose.override.yaml` and recreate
+the app. To use the original project volumes again, run
+`docker compose -f compose.yaml up -d --no-deps app`.
 
 ## Custom sources
 

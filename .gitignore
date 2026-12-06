@@ -10,13 +10,14 @@ dist/
 !.env.example
 
 .streamlit/secrets.toml
+/compose.override.yaml
 
 # Runtime history and evidence may contain private organizational data.
 chroma_db/
-data/assessment_history.json
 .cache/nvd/
-data/va_live_test_results/
-data/private/
+/data/*
+!/data/README.md
+/private/
 
 # Ignore old input paths if private files are copied back to the root.
 /va-user-input/

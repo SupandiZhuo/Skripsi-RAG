@@ -1,7 +1,7 @@
-"""Offline Acunetix CSV ingestion. Scanner evidence never becomes model context.
+"""Offline Acunetix CSV ingestion.
 
-Keep every CSV record, including invalid rows and CVE-less findings. Only
-explicit CVEList identifiers are eligible for the NVD assessment pipeline.
+Keep invalid rows and findings without CVEs. CVEList supplies reported CVEs,
+and optional CWEList supplies reported weakness categories.
 """
 import csv
 import hashlib
@@ -11,6 +11,7 @@ import re
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FINDINGS = 10000
 _CVE = re.compile(r"(?<![A-Za-z0-9_-])CVE-\d{4}-\d{4,}(?![A-Za-z0-9_-])", re.I)
+_CWE = re.compile(r"(?<![A-Za-z0-9_-])CWE-[1-9][0-9]*(?![A-Za-z0-9_-])", re.I)
 _REQUIRED = {"Target", "Name", "CVEList", "Severity", "Affects"}
 
 
@@ -60,6 +61,10 @@ def parse_acunetix_csv(content: bytes, filename: str = "report.csv") -> dict:
             cves = sorted({value.upper() for value in _CVE.findall(cve_text)}) if status == "ready" else []
             if not cves and cve_text.strip(' \t\r\n"[]'):
                 issues.append("CVEList contains no valid explicit CVE identifier.")
+            cwe_text = row.get("CWEList", "")
+            cwes = sorted({value.upper() for value in _CWE.findall(cwe_text)}) if status == "ready" else []
+            if status == "ready" and not cwes and cwe_text.strip(' \t\r\n"[]'):
+                issues.append("CWEList contains no valid explicit CWE identifier.")
             false_positive = row.get("IsFalsePositive", "").strip().lower() in {"true", "yes", "1"}
             if false_positive and status == "ready":
                 status = "false_positive"
@@ -69,7 +74,7 @@ def parse_acunetix_csv(content: bytes, filename: str = "report.csv") -> dict:
                 "parameter": row.get("Parameter", ""), "module": row.get("ModuleName", ""),
                 "description": row.get("Description", ""), "impact": row.get("Impact", ""),
                 "recommendation": row.get("Recommendation", ""),
-                "cve_ids": cves, "scanner_severity": row.get("Severity", ""),
+                "cve_ids": cves, "cwe_ids": cwes, "scanner_severity": row.get("Severity", ""),
                 "scanner_cvss_vector": row.get("CVSS3 Descriptor", ""),
                 "scanner_cvss_score": row.get("CVSS3 Score", ""),
                 "scanner_cvss4_vector": row.get("CVSS4 Descriptor", ""),
@@ -92,6 +97,7 @@ def parse_acunetix_csv(content: bytes, filename: str = "report.csv") -> dict:
 def findings_preview(report: dict) -> list[dict]:
     return [{"Row": f["row_number"], "Finding": f["name"], "Target": f["target"],
              "Location": f["affects"], "CVE": ", ".join(f["cve_ids"]),
+             "CWE": ", ".join(f.get("cwe_ids", [])),
              "Scanner Severity": f["scanner_severity"], "Scanner CVSS": f["scanner_cvss_score"],
              "Import Status": f["import_status"], "Issues": " ".join(f["issues"])}
             for f in report["findings"]]

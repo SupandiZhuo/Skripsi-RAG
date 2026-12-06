@@ -29,7 +29,6 @@ from skripsi_rag.rag_retrieval import CONTEXT_METADATA_FIELDS, filtered_metadata
 from test_ingest_assets_v2 import DummyEmbeddings
 
 ROOT = Path(__file__).resolve().parents[1]
-V2_CSV = ROOT / "data" / "examples" / "asset_data_v2.csv"
 
 V1_ONLY_METADATA = {
     "asset_id": "SRV-100",
@@ -66,19 +65,19 @@ def test_app_vector_store_targets_v2_collection():
     )
 
 
-def test_temporary_v2_collection_contains_ingested_assets(tmp_path):
+def test_temporary_v2_collection_contains_ingested_assets(tmp_path, asset_csv_files):
     store = ingest_v2_to_chromadb(
-        csv_file=str(V2_CSV), collection_name=COLLECTION_NAME_V2,
+        csv_file=str(asset_csv_files["v2"]), collection_name=COLLECTION_NAME_V2,
         persist_directory=str(tmp_path), embeddings=DummyEmbeddings(),
     )
     ids = set(store.get()["ids"])
     assert "asset:SRV-001" in ids
-    assert {document_id(row["asset_id"]) for row in load_assets(str(V2_CSV))} == ids
+    assert {document_id(row["asset_id"]) for row in load_assets(str(asset_csv_files["v2"]))} == ids
     assert all(doc_id.startswith("asset:") for doc_id in ids)
 
 
-def test_filtered_metadata_exposes_v2_evidence():
-    rows = {row["asset_id"]: row for row in load_assets(str(V2_CSV))}
+def test_filtered_metadata_exposes_v2_evidence(asset_csv_files):
+    rows = {row["asset_id"]: row for row in load_assets(str(asset_csv_files["v2"]))}
     metadata = build_v2_document(rows["SRV-001"]).metadata
 
     filtered = filtered_metadata(metadata)
@@ -97,8 +96,8 @@ def test_filtered_metadata_exposes_v2_evidence():
     assert filtered["schema_version"] == "2.0"
 
 
-def test_filtered_metadata_order_is_stable():
-    rows = load_assets(str(V2_CSV))
+def test_filtered_metadata_order_is_stable(asset_csv_files):
+    rows = load_assets(str(asset_csv_files["v2"]))
     metadata = build_v2_document(rows[0]).metadata
     filtered = filtered_metadata(metadata)
     assert list(filtered.keys()) == [
@@ -113,8 +112,8 @@ def test_filtered_metadata_backward_compatible_with_v1_documents():
     assert "confidentiality_requirement" not in filtered
 
 
-def test_retrieval_returns_v2_candidates_with_full_context(tmp_path):
-    rows = load_assets(str(V2_CSV))
+def test_retrieval_returns_v2_candidates_with_full_context(tmp_path, asset_csv_files):
+    rows = load_assets(str(asset_csv_files["v2"]))
     documents = [build_v2_document(row) for row in rows]
     ids = [document_id(row["asset_id"]) for row in rows]
 

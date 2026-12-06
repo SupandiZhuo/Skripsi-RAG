@@ -3,6 +3,10 @@ x-runtime: &runtime
   image: skripsi-rag:local
   environment:
     GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
+    # Docker defaults to local inference, independently of any legacy LLM_PROVIDER in .env.
+    LLM_PROVIDER: ${DOCKER_LLM_PROVIDER:-ollama}
+    OLLAMA_BASE_URL: http://ollama:11434
+    OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1}
 
 services:
   app:
@@ -14,26 +18,37 @@ services:
       - app-data:/app/data
       - nvd-cache:/app/.cache/nvd
       - model-cache:/home/app/.cache/huggingface
+    depends_on:
+      ollama:
+        condition: service_healthy
+      ollama-model:
+        condition: service_completed_successfully
     restart: unless-stopped
 
-  # Run once explicitly. Ordinary app restarts must not overwrite asset edits.
-  init:
+  # Private Docker-network endpoint; no host Ollama installation or port needed.
+  ollama:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: [CMD, ollama, list]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  # One-shot model provisioning; cached models are not downloaded again.
+  ollama-model:
     <<: *runtime
-    profiles: [setup]
-    command: [python, scripts/ingest_assets.py, --orion-package, /inputs/orion]
+    command: [python, -u, scripts/provision_ollama.py]
     healthcheck:
       disable: true
-    volumes:
-      - chroma-data:/app/chroma_db
-      - app-data:/app/data
-      - nvd-cache:/app/.cache/nvd
-      - model-cache:/home/app/.cache/huggingface
-      - type: bind
-        source: ${ORION_PACKAGE_PATH:-./data/private/orion}
-        target: /inputs/orion
-        read_only: true
-        bind:
-          create_host_path: false
+    depends_on:
+      ollama:
+        condition: service_healthy
     restart: "no"
 
 volumes:
@@ -41,3 +56,4 @@ volumes:
   app-data:
   nvd-cache:
   model-cache:
+  ollama-data:

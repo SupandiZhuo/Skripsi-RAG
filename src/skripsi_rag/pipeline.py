@@ -21,6 +21,7 @@ from skripsi_rag.cve_applicability import determine_applicability
 from skripsi_rag.cvss_engine import build_environmental_vector, calculate_cvss, validate_base_vector
 from skripsi_rag.llm_assessment import DEFAULT_MODEL, DEFAULT_PROVIDER, ContextualAssessment, analyze_with_llm
 from skripsi_rag.organizational_priority import calculate_organizational_priority
+from skripsi_rag.rag_retrieval import DocumentRetrievalResult
 
 # Exclude labels, contact/IP data and arbitrary scenario payloads from model input.
 # build_model_context applies the separate CIA-baseline leakage policy.
@@ -66,13 +67,15 @@ def run_assessment(nvd_data, asset_metadata, api_key: str = "", experiment_id: s
                    scenario_id: str | None = None, run_id: str | None = None,
                    vector_override: str | None = None, override_reason: str = "",
                    graph_dependencies=None, analyzer=None, retrieval_query: str | None = None,
-                   embedding_model: str | None = None, config_hash: str | None = None) -> dict:
+                   embedding_model: str | None = None, config_hash: str | None = None,
+                   document_retrieval: DocumentRetrievalResult | None = None) -> dict:
     """Return baseline/predictions/provenance/failures without importing Streamlit.
 
     Unknown applicability never produces remediation priority; any contextual
     score is provisional. Not Applicable gates contextual assessment entirely.
     E1 never reads asset evidence for applicability or deterministic priority.
-    E3 retrieval errors stop the run rather than silently becoming E2.
+    E3 experiment runs require document retrieval. Shared operational evidence
+    can use the direct asset profile with an explicit missing-document status.
     Callers must explicitly consent to sending minimized context to a cloud LLM;
     a local provider ("ollama") needs neither cloud consent nor an API key.
     Inject ``analyzer`` for offline contract tests; no model is called for E0.
@@ -100,7 +103,7 @@ def run_assessment(nvd_data, asset_metadata, api_key: str = "", experiment_id: s
         "created_at": datetime.now(timezone.utc).isoformat(), "status": "pending",
         "base_vector": nvd.get("vector_string", ""), "base_score": None,
         "nvd_base_score": nvd.get("base_score"), "technical_severity": None,
-        "vector_origin": "nvd", "override_reason": None, "main_test_set_eligible": True,
+        "vector_origin": "nvd", "override_reason": None, "main_test_set_eligible": document_retrieval is None,
         "predicted_cr": None, "predicted_ir": None, "predicted_ar": None,
         "llm_priority": None, "deterministic_priority": None, "investigation_priority": None,
         "computed_environmental_vector": None, "computed_environmental_score": None,
@@ -185,16 +188,25 @@ def run_assessment(nvd_data, asset_metadata, api_key: str = "", experiment_id: s
     if experiment_id in {"E2", "E3"}:
         evidence = []
         if experiment_id == "E3":
-            if context_store is None:
+            if context_store is None and document_retrieval is None:
                 return finish("failed", "retrieval_unavailable", "retrieval")
             try:
-                from skripsi_rag.rag_retrieval import build_document_query, retrieve_document_context
-                retrieval = retrieve_document_context(context_store,
-                    retrieval_query if retrieval_query is not None else build_document_query(nvd, asset),
-                    asset.get("asset_id", ""), top_k=top_k, relevance_threshold=relevance_threshold)
-                record["retrieval"] = json_safe(retrieval)
-                if retrieval.error:
-                    return finish("failed", "retrieval_failure", "retrieval")
+                from skripsi_rag.rag_retrieval import (
+                    build_document_query, retrieve_document_context, validate_group_retrieval,
+                )
+                if document_retrieval is None:
+                    retrieval = retrieve_document_context(context_store,
+                        retrieval_query if retrieval_query is not None else build_document_query(nvd, asset),
+                        asset.get("asset_id", ""), top_k=top_k, relevance_threshold=relevance_threshold)
+                    record["retrieval"] = json_safe(retrieval.to_dict())
+                    if retrieval.error:
+                        return finish("failed", "retrieval_failure", "retrieval")
+                else:
+                    validate_group_retrieval(document_retrieval, asset.get("asset_id"), relevance_threshold)
+                    retrieval = document_retrieval
+                    record["retrieval"] = json_safe(retrieval.to_dict())
+                    if retrieval.status == "retrieval_failed":
+                        record["failures"].append({"error_type": "retrieval_failure", "stage": "retrieval"})
                 evidence = retrieval.accepted
                 record["retrieved_document_ids"] = [item.metadata["document_id"] for item in evidence]
                 record["retrieval_scores"] = [item.relevance_score for item in evidence]
@@ -207,6 +219,11 @@ def run_assessment(nvd_data, asset_metadata, api_key: str = "", experiment_id: s
         try:
             from skripsi_rag.llm_assessment import build_model_context
             context = build_model_context(asset, retrieved_evidence=evidence)
+            if document_retrieval is not None and experiment_id == "E3":
+                used_documents = bool(context["retrieved_evidence"])
+                record["context_basis"] = "document_evidence" if used_documents else "asset_profile"
+                if not used_documents:
+                    record["warnings"].append("asset_profile_fallback")
         except Exception as exc:
             record["failures"].append({"error_type": "context_validation_failure", "stage": "context",
                                         "exception_class": type(exc).__name__})

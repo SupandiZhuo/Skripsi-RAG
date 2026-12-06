@@ -14,7 +14,6 @@ python -m pytest tests/test_ingest_assets_v2.py -q
 import csv
 import io
 from contextlib import redirect_stdout
-from pathlib import Path
 
 import pytest
 from langchain_chroma import Chroma
@@ -29,9 +28,6 @@ from skripsi_rag.ingest_assets import (
     ingest_v2_to_chromadb,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-V1_CSV = ROOT / "data" / "examples" / "asset_data_v1.csv"
-V2_CSV = ROOT / "data" / "examples" / "asset_data_v2.csv"
 
 
 class DummyEmbeddings:
@@ -51,27 +47,26 @@ class DummyEmbeddings:
         return vector
 
 
-def expected_ids():
-    return [document_id(row["asset_id"]) for row in load_assets(str(V2_CSV))]
+def expected_ids(csv_file):
+    return [document_id(row["asset_id"]) for row in load_assets(str(csv_file))]
 
 
-def test_legacy_ingestion_logs_support_cp1252(monkeypatch):
+def test_legacy_ingestion_logs_support_cp1252(monkeypatch, asset_csv_files):
     class Console(io.StringIO):
         def write(self, value):
             value.encode("cp1252")
             return super().write(value)
 
     store = object()
-    monkeypatch.setattr(ingest_assets, "CSV_FILE", str(V1_CSV))
     monkeypatch.setattr(ingest_assets, "HuggingFaceEmbeddings", lambda **kwargs: DummyEmbeddings())
     monkeypatch.setattr(ingest_assets.Chroma, "from_documents", lambda **kwargs: store)
     console = Console()
     with redirect_stdout(console):
-        assert ingest_assets.ingest_to_chromadb() is store
+        assert ingest_assets.ingest_to_chromadb(str(asset_csv_files["v1"])) is store
     assert "Ingestion selesai" in console.getvalue()
 
 
-def ingest(tmp_path, csv_file=V2_CSV, collection=COLLECTION_NAME_V2):
+def ingest(tmp_path, csv_file, collection=COLLECTION_NAME_V2):
     return ingest_v2_to_chromadb(
         csv_file=str(csv_file),
         collection_name=collection,
@@ -98,19 +93,19 @@ def snapshot(store):
     }
 
 
-def test_ingests_seven_assets(tmp_path):
-    store = ingest(tmp_path)
+def test_ingests_seven_assets(tmp_path, asset_csv_files):
+    store = ingest(tmp_path, asset_csv_files["v2"])
     ids = store.get()["ids"]
     assert len(ids) == 7
-    assert set(ids) == set(expected_ids())
+    assert set(ids) == set(expected_ids(asset_csv_files["v2"]))
 
     reopened = open_store(tmp_path)
-    assert set(reopened.get()["ids"]) == set(expected_ids())
+    assert set(reopened.get()["ids"]) == set(expected_ids(asset_csv_files["v2"]))
 
 
-def test_document_content_covers_required_sections(tmp_path):
-    store = ingest(tmp_path)
-    rows = {row["asset_id"]: row for row in load_assets(str(V2_CSV))}
+def test_document_content_covers_required_sections(tmp_path, asset_csv_files):
+    store = ingest(tmp_path, asset_csv_files["v2"])
+    rows = {row["asset_id"]: row for row in load_assets(str(asset_csv_files["v2"]))}
     doc_id = document_id("SRV-001")
     content = store.get(ids=[doc_id])["documents"][0]
 
@@ -142,15 +137,15 @@ def test_document_id_is_deterministic():
 
 
 @pytest.mark.parametrize("flag", [True, False, "true", "false", "unknown"])
-def test_document_preserves_explicit_inventory_verification(flag):
-    row = dict(load_assets(str(V2_CSV))[0], inventory_verified=flag)
+def test_document_preserves_explicit_inventory_verification(flag, asset_csv_files):
+    row = dict(load_assets(str(asset_csv_files["v2"]))[0], inventory_verified=flag)
     document = build_v2_document(row)
     assert document.metadata["inventory_verified"] == flag
     assert "Inventory completeness verified:" in document.page_content
 
 
-def test_csv_ingestion_preserves_inventory_verification_extension(tmp_path):
-    row = dict(load_assets(str(V2_CSV))[0], software_inventory_json="[]", inventory_verified="true")
+def test_csv_ingestion_preserves_inventory_verification_extension(tmp_path, asset_csv_files):
+    row = dict(load_assets(str(asset_csv_files["v2"]))[0], software_inventory_json="[]", inventory_verified="true")
     csv_path = tmp_path / "inventory.csv"
     with csv_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=V2_COLUMNS + ["software_inventory_json", "inventory_verified"])
@@ -161,33 +156,33 @@ def test_csv_ingestion_preserves_inventory_verification_extension(tmp_path):
     assert saved["metadatas"][0]["inventory_verified"] == "true"
 
 
-def test_ingested_ids_match_deterministic_ids(tmp_path):
-    store = ingest(tmp_path)
-    assert set(store.get()["ids"]) == set(expected_ids())
+def test_ingested_ids_match_deterministic_ids(tmp_path, asset_csv_files):
+    store = ingest(tmp_path, asset_csv_files["v2"])
+    assert set(store.get()["ids"]) == set(expected_ids(asset_csv_files["v2"]))
 
-    again = ingest(tmp_path)
-    assert set(again.get()["ids"]) == set(expected_ids())
+    again = ingest(tmp_path, asset_csv_files["v2"])
+    assert set(again.get()["ids"]) == set(expected_ids(asset_csv_files["v2"]))
 
 
-def test_rerun_creates_no_duplicates(tmp_path):
-    first = ingest(tmp_path)
+def test_rerun_creates_no_duplicates(tmp_path, asset_csv_files):
+    first = ingest(tmp_path, asset_csv_files["v2"])
     first_snapshot = snapshot(first)
 
-    second = ingest(tmp_path)
+    second = ingest(tmp_path, asset_csv_files["v2"])
     second_snapshot = snapshot(second)
 
     assert len(first_snapshot) == 7
     assert len(second_snapshot) == 7
-    assert set(second_snapshot) == set(expected_ids())
+    assert set(second_snapshot) == set(expected_ids(asset_csv_files["v2"]))
     assert second_snapshot == first_snapshot
 
     reopened = open_store(tmp_path)
     assert len(reopened.get()["ids"]) == 7
 
 
-def test_metadata_preserves_all_schema_v2_fields(tmp_path):
-    store = ingest(tmp_path)
-    rows = {row["asset_id"]: row for row in load_assets(str(V2_CSV))}
+def test_metadata_preserves_all_schema_v2_fields(tmp_path, asset_csv_files):
+    store = ingest(tmp_path, asset_csv_files["v2"])
+    rows = {row["asset_id"]: row for row in load_assets(str(asset_csv_files["v2"]))}
 
     for asset_id, row in rows.items():
         data = store.get(ids=[document_id(asset_id)])
@@ -199,8 +194,8 @@ def test_metadata_preserves_all_schema_v2_fields(tmp_path):
             assert metadata[field] == expected, f"{asset_id}: {field} mismatch"
 
 
-def test_metadata_contains_assessment_evidence(tmp_path):
-    store = ingest(tmp_path)
+def test_metadata_contains_assessment_evidence(tmp_path, asset_csv_files):
+    store = ingest(tmp_path, asset_csv_files["v2"])
     metadata = store.get(ids=[document_id("SRV-001")])["metadatas"][0]
 
     assert metadata["asset_id"] == "SRV-001"
@@ -215,13 +210,13 @@ def test_metadata_contains_assessment_evidence(tmp_path):
     assert metadata["integrity_requirement"] == "X"
     assert metadata["availability_requirement"] == "X"
     assert metadata["source"] == "synthetic_sample"
-    assert metadata["source_reference"] == "asset_data.csv v1 migration"
+    assert metadata["source_reference"] == "automated schema fixture"
     assert metadata["is_synthetic"] == "true"
     assert metadata["schema_version"] == "2.0"
 
 
-def test_blank_optional_values_become_unknown(tmp_path):
-    row = load_assets(str(V2_CSV))[0]
+def test_blank_optional_values_become_unknown(tmp_path, asset_csv_files):
+    row = load_assets(str(asset_csv_files["v2"]))[0]
     row["owner"] = ""
     row["business_function"] = "   "
     row["data_classification"] = ""
@@ -234,8 +229,7 @@ def test_blank_optional_values_become_unknown(tmp_path):
     assert f"owner {UNKNOWN}" in document.page_content
 
 
-def test_original_collection_not_modified(tmp_path, monkeypatch):
-    monkeypatch.setattr(ingest_assets, "CSV_FILE", str(V1_CSV))
+def test_original_collection_not_modified(tmp_path, monkeypatch, asset_csv_files):
     monkeypatch.setattr(ingest_assets, "CHROMA_PERSIST_DIR", str(tmp_path))
     monkeypatch.setattr(
         ingest_assets,
@@ -243,18 +237,18 @@ def test_original_collection_not_modified(tmp_path, monkeypatch):
         lambda model_name: DummyEmbeddings(),
     )
 
-    original_store = ingest_assets.ingest_to_chromadb()
+    original_store = ingest_assets.ingest_to_chromadb(str(asset_csv_files["v1"]))
     before = snapshot(original_store)
     assert len(before) == 7
 
-    ingest(tmp_path)
+    ingest(tmp_path, asset_csv_files["v2"])
 
     after = snapshot(open_store(tmp_path, collection=COLLECTION_NAME))
     assert after == before
     assert all(not doc_id.startswith("asset:") for doc_id in after)
 
     v2_ids = set(open_store(tmp_path, collection=COLLECTION_NAME_V2).get()["ids"])
-    assert v2_ids == set(expected_ids())
+    assert v2_ids == set(expected_ids(asset_csv_files["v2"]))
     assert set(before).isdisjoint(v2_ids)
 
 
@@ -266,8 +260,8 @@ def write_invalid_csv(path, header, rows):
             writer.writerow([row[column] for column in header])
 
 
-def test_invalid_schema_rejected_before_any_write(tmp_path):
-    rows = load_assets(str(V2_CSV))
+def test_invalid_schema_rejected_before_any_write(tmp_path, asset_csv_files):
+    rows = load_assets(str(asset_csv_files["v2"]))
     bad_csv = tmp_path / "invalid.csv"
     write_invalid_csv(bad_csv, [c for c in V2_COLUMNS if c != "vendor"], rows)
 
@@ -285,8 +279,8 @@ def test_invalid_schema_rejected_before_any_write(tmp_path):
     assert not store_dir.exists()
 
 
-def test_missing_required_field_rejected(tmp_path):
-    rows = load_assets(str(V2_CSV))
+def test_missing_required_field_rejected(tmp_path, asset_csv_files):
+    rows = load_assets(str(asset_csv_files["v2"]))
     rows[0] = dict(rows[0])
     rows[0]["asset_id"] = ""
     bad_csv = tmp_path / "missing_id.csv"

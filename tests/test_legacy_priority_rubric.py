@@ -203,8 +203,8 @@ def test_v1_style_metadata_without_v2_fields_still_classifies():
     assert "environment" in result.unknown_factors
 
 
-def test_full_v2_dataset_classifies_deterministically():
-    assets = load_assets("data/examples/asset_data_v2.csv")
+def test_full_v2_dataset_classifies_deterministically(asset_csv_files):
+    assets = load_assets(str(asset_csv_files["v2"]))
     expected = {
         "SRV-001": "P2",  # 27+30+0+8 = 65
         "SRV-002": "P2",  # 27+22+20+0 = 69

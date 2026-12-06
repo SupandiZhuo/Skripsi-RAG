@@ -2,7 +2,13 @@
 
 ## Objective
 
-Evaluate whether organizational evidence helps a model assign CVSS v3.1 Environmental Requirements (CR/IR/AR) and whether retrieving documents adds value beyond directly supplied asset metadata. The system is a **single-user research prototype**, not a production vulnerability scanner or a validated risk oracle.
+Evaluate whether retrieved organizational evidence helps analysts choose and justify the next action for a scanner finding. The product is a single-user decision-support prototype. For CVE-backed findings, the existing CVSS v3.1 Environmental Requirements study remains a separate experiment.
+
+## Scanner triage evaluation
+
+Use the same report, grouping, asset profiles, provider, model, and priority rules in **AI without documents (comparison)** and **Full AI + RAG**. Pair the group exports by report and group. Use the automated action and priority columns for model comparisons, and record analyst outcomes independently before revealing either verdict. Compare agreement on next action and urgency, whether the cited excerpt applies to the affected locations, analyst review time, and how often grouping requires a split. Include uncertain or mixed-scope findings, cases without relevant documents, and at least one confirmed and one uncertain CVE match for separate CVE workflow checks. The number of priority increases describes the rule's behavior. Independent judgments are needed to measure the quality of those changes.
+
+## CVE research questions
 
 - **RQ1:** Does direct organizational context improve agreement with independent expert CR/IR/AR labels compared with no organizational context (E1 versus E2)?
 - **RQ2:** Does asset-filtered document retrieval improve agreement beyond the same direct asset profile (E2 versus E3)?

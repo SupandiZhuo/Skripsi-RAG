@@ -2,7 +2,6 @@
 import csv
 import hashlib
 import json
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -25,9 +24,9 @@ def write_csv(path, rows):
 
 
 @pytest.fixture
-def package(tmp_path):
+def package(tmp_path, asset_csv_files):
     root = tmp_path / "package"
-    source = load_assets(str(Path(__file__).resolve().parents[1] / "data/examples/asset_data_v2.csv"))[:2]
+    source = load_assets(str(asset_csv_files["v2"]))[:2]
     assets, software, documents = [], [], []
     for i, row in enumerate(source, start=1):
         asset = dict(row, asset_id=f"ORI-TEST-{i}", cpe="unknown", is_synthetic="true",
@@ -137,3 +136,11 @@ def test_custom_asset_csv_is_forwarded_without_replacing_source_file(package):
     with patch("skripsi_rag.ingest_assets.ingest_v2_to_chromadb") as ingest:
         main(["--v2", "--asset-csv", path])
     assert ingest.call_args.kwargs["csv_file"] == path
+
+
+@pytest.mark.parametrize("args", [[], ["--v2"], ["--legacy"]])
+def test_asset_ingestion_requires_an_explicit_source(args):
+    with patch("skripsi_rag.ingest_assets.Chroma") as chroma, pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+    chroma.assert_not_called()

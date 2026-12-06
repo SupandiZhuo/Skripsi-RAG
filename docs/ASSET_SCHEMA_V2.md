@@ -7,8 +7,8 @@ context source in the Context-Aware Vulnerability Assessment pipeline
 Status (Phase 2):
 
 - **Phase 2A** implemented the schema validator, the sample dataset, and a
-  dedicated ingestion pipeline (`ingest_assets.py --v2`) that embeds
-  `data/examples/asset_data_v2.csv` into a NEW ChromaDB collection
+  dedicated ingestion pipeline (`ingest_assets.py --v2 --asset-csv PATH`) that embeds
+  a caller-selected asset CSV into the ChromaDB collection
   `corporate_assets_v2` (deterministic `asset:<asset_id>` IDs, upsert,
   idempotent). The original `corporate_assets` collection and the v1
   ingestion workflow were not modified.
@@ -35,7 +35,7 @@ Status (Phase 2):
 
 ## Sample dataset
 
-`data/examples/asset_data_v2.csv` contains the seven original sample assets
+`data/private/manual-import/demo/asset_data_v2.csv` holds the seven original sample assets
 (SRV-001 … SRV-007) migrated from `asset_data.csv`. **All sample data is
 synthetic** (`is_synthetic=true`, `source=synthetic_sample`); it does not
 describe any real organization's assets.
@@ -149,8 +149,8 @@ overrides):
 Lightweight stdlib validator (no new dependencies):
 
 ```powershell
-python -m skripsi_rag.asset_schema_v2                    # validates data/examples/asset_data_v2.csv
-python -m pytest test_asset_schema_v2.py -q   # automated tests
+python -m skripsi_rag.asset_schema_v2 ./data/private/manual-import/demo/asset_data_v2.csv
+python -m pytest tests/test_asset_schema_v2.py -q
 ```
 
 `asset_schema_v2.validate_csv()` returns a list of error messages (empty
@@ -164,5 +164,4 @@ expected-vs-actual values.
 | `asset_id`, `asset_name`, `ip_address`, `network_zone`, `business_criticality`, `data_sensitivity`, `description` | Retained byte-identical |
 | *(none)* | + 19 new fields, `unknown`/`X` where no source data |
 
-`data/examples/asset_data_v1.csv` (originally `asset_data.csv`) remains the dataset ingested into the existing
-`corporate_assets` ChromaDB collection until Phase 2.
+The original v1 CSV remains under `data/private/manual-import/demo/` for offline comparison.

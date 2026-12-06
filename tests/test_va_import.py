@@ -3,7 +3,7 @@ import io
 
 import pytest
 
-from skripsi_rag.va_import import parse_acunetix_csv, results_csv
+from skripsi_rag.va_import import findings_preview, parse_acunetix_csv, results_csv
 
 
 HEADERS = ["Target", "Name", "Affects", "ModuleName", "CVEList", "Severity", "IsFalsePositive",
@@ -43,6 +43,23 @@ def test_empty_quoted_cve_is_not_inferred_from_name_or_references():
         **{"Reference (Name|Url)": "CVE-2024-1234|https://example.test"})]))["findings"][0]
     assert not f["cve_ids"]
     assert not f["issues"]
+
+
+def test_optional_cwe_list_preserves_only_explicit_reported_categories():
+    headers = HEADERS[:5] + ["CWEList"] + HEADERS[5:]
+    report = parse_acunetix_csv(csv_bytes([
+        finding(CVEList='""', CWEList='"cwe-79, CWE-89, CWE-79, 287, not-CWE-20, CWE-0"'),
+        finding(Name="CWE-79", CWEList="", **{"Reference (Name|Url)": "CWE-79|https://example.test"}),
+        finding(CWEList="287"),
+    ], headers))
+    cwe_only, cve_only, unrecognized = report["findings"]
+    assert cwe_only["cve_ids"] == []
+    assert cwe_only["cwe_ids"] == ["CWE-79", "CWE-89"]
+    assert cve_only["cwe_ids"] == []
+    assert unrecognized["cwe_ids"] == []
+    assert unrecognized["import_status"] == "ready"
+    assert "CWEList contains no valid explicit CWE identifier." in unrecognized["issues"]
+    assert [row["CWE"] for row in findings_preview(report)] == ["CWE-79, CWE-89", "", ""]
 
 
 def test_known_omitted_cvss4_cells_restores_reference_with_diagnostic():
