@@ -1,11 +1,13 @@
-"""Persist analyst decisions and split groups for an exact scanner report."""
+"""Persist scanner results and scoped analyst decisions."""
 
+import gzip
 import hashlib
 import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from zlib import error as ZlibError
 
 REVIEW_PATH = Path("data/scanner_reviews.sqlite3")
 
@@ -21,7 +23,10 @@ def load_report_reviews(report_id, path=REVIEW_PATH):
     if not path.exists():
         return {}
     with closing(sqlite3.connect(path)) as db:
-        rows = db.execute("SELECT record_key, record FROM reviews WHERE report_id = ?", (report_id,))
+        if "reviews" not in _history_tables(db):
+            return {}
+        rows = db.execute("SELECT record_key, record FROM reviews WHERE report_id = ? AND record_key GLOB 'decision:*'",
+                          (report_id,))
         return {key: json.loads(record) for key, record in rows}
 
 
@@ -38,6 +43,83 @@ def save_report_review(report_id, key, record, path=REVIEW_PATH):
             ON CONFLICT (report_id, record_key) DO UPDATE SET record = excluded.record""",
                    (report_id, key, json.dumps(record, ensure_ascii=False)))
     return record
+
+
+def _history_tables(db):
+    return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def save_scan_run(batch, path=REVIEW_PATH):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    report = batch["report"]
+    summary = {
+        "timestamp": batch["created_at"], "filename": report["filename"],
+        "detections": len(report["findings"]), "groups": len(batch["groups"]),
+        "provider": batch["requested_provider"], "model": batch["requested_model"],
+        "model_assessments": batch["scanner_model_accepted"] + len({
+            case["assessment"]["run_id"] for case in batch["cases"]
+            if (case.get("assessment") or {}).get("model_output")
+        }),
+    }
+    result = gzip.compress(json.dumps(batch, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS scan_runs (
+            batch_id TEXT PRIMARY KEY, summary TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS scan_results (
+            batch_id TEXT PRIMARY KEY, result BLOB NOT NULL
+        )""")
+        db.execute("INSERT OR IGNORE INTO scan_runs VALUES (?, ?)",
+                   (batch["batch_id"], json.dumps(summary, ensure_ascii=False)))
+        db.execute("INSERT OR IGNORE INTO scan_results VALUES (?, ?)",
+                   (batch["batch_id"], result))
+
+
+def load_scan_result(batch_id, path=REVIEW_PATH):
+    path = Path(path)
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path)) as db:
+        if "scan_results" not in _history_tables(db):
+            return None
+        row = db.execute("SELECT result FROM scan_results WHERE batch_id = ?", (batch_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        result = json.loads(gzip.decompress(row[0]))
+    except (EOFError, TypeError, ValueError, OSError, ZlibError) as exc:
+        raise ValueError("Invalid saved scanner result.") from exc
+    if not isinstance(result, dict) or result.get("batch_id") != batch_id:
+        raise ValueError("Saved scanner result does not match this run.")
+    return result
+
+
+def load_scanner_history(path=REVIEW_PATH):
+    path = Path(path)
+    if not path.exists():
+        return [], []
+    runs, reviews = [], []
+    with closing(sqlite3.connect(path)) as db:
+        tables = _history_tables(db)
+        if "scan_runs" in tables:
+            result_ids = {key for key, in db.execute("SELECT batch_id FROM scan_results")} if "scan_results" in tables else set()
+            runs = [
+                {**json.loads(summary), "batch_id": key, "result_available": key in result_ids}
+                for key, summary in db.execute("SELECT batch_id, summary FROM scan_runs ORDER BY rowid DESC")
+            ]
+        if "reviews" in tables:
+            rows = db.execute("SELECT report_id, record_key, record FROM reviews WHERE record_key GLOB 'decision:*'")
+            for report_id, key, raw in rows:
+                group_id, asset_id, service_assets = json.loads(key.removeprefix("decision:"))
+                record = json.loads(raw)
+                reviews.append({
+                    "timestamp": record.get("saved_at", ""), "report": record.get("filename") or report_id[:12],
+                    "finding": record.get("finding") or group_id, "assets": ", ".join(service_assets or ([asset_id] if asset_id else [])),
+                    "decision": "Confirmed with verified evidence" if record.get("context_confirmed") else record["outcome"],
+                    "note": record.get("note", ""),
+                })
+    return runs, sorted(reviews, key=lambda review: review["timestamp"], reverse=True)
 
 
 def evidence_reference(excerpt):

@@ -8,7 +8,6 @@
 !src/**/*.py
 !scripts/
 !scripts/ingest_assets.py
-!scripts/provision_ollama.py
 !evaluation/
 !evaluation/*.py
 !evaluation/config.json

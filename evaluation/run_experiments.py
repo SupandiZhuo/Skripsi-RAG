@@ -115,9 +115,9 @@ def run_batch(scenarios, assets, snapshots_dir, output_dir, config: ExperimentCo
     """
     _validate_scenarios(scenarios, assets)
     needs_model = any(experiment != "E0" for experiment in config.experiments)
-    if needs_model and config.provider == "gemini" and allow_cloud is not True:
+    if needs_model and allow_cloud is not True:
         raise PermissionError("Cloud E1-E3 require explicit --allow-cloud consent for cloud processing.")
-    if needs_model and config.provider == "gemini" and analyzer is None and not api_key:
+    if needs_model and analyzer is None and not api_key:
         raise ValueError("GOOGLE_API_KEY or GEMINI_API_KEY required; never supply it in config.")
     if not scenarios:
         raise ValueError("No scenarios supplied. No research data will be synthesized.")
@@ -190,15 +190,15 @@ def main(argv=None):
     parser.add_argument("--snapshots-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--allow-cloud", action="store_true",
-                        help="Explicit consent to send minimized context to a cloud LLM; not required for local providers")
+                        help="Explicit consent to send minimized context to Gemini for E1-E3")
     parser.add_argument("--document-store", help="E3 existing Chroma persistence directory")
     parser.add_argument("--labels", help="Optional external adjudicated JSONL, read AFTER predictions only")
     args = parser.parse_args(argv)
     key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
     config = ExperimentConfig.from_json(args.config)
-    if any(e != "E0" for e in config.experiments) and config.provider == "gemini":
+    if any(e != "E0" for e in config.experiments):
         if not args.allow_cloud:
-            parser.error("Cloud E1-E3 require --allow-cloud; local providers do not.")
+            parser.error("E1-E3 require --allow-cloud.")
         if not key:
             parser.error("GOOGLE_API_KEY or GEMINI_API_KEY is required for cloud E1-E3.")
     store = open_document_store(args.document_store, config) if "E3" in config.experiments else None

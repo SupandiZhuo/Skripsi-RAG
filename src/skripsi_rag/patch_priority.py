@@ -71,7 +71,9 @@ def scanner_patch_priority(finding, review, retrieval):
 
 
 def case_priority(case, finding, retrieval):
-    if case.get('status') in {'false_positive','invalid_row','unmapped_asset','grouping_review'} or case.get('next_action') in {'Map asset','Confirm CVE asset','Confirm or split'}:
+    if case.get('status') == 'nvd_rejected':
+        return dict(tier=None, kind='Excluded', reason='The CVE record was rejected.', evidence_ids=[])
+    if case.get('status') in {'false_positive','invalid_row','unmapped_asset'} or case.get('next_action') in {'Map asset','Confirm CVE asset'}:
         return dict(tier=None, kind='Excluded' if case.get('status')=='false_positive' else 'Needs input', reason=case.get('action_reason') or 'Resolve the review prerequisite.', evidence_ids=[])
     a = case.get('assessment') or {}
     applicability = (a.get('applicability') or {}).get('status')

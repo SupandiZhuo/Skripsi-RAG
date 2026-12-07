@@ -34,12 +34,14 @@ def test_v30_is_explicitly_unsupported_without_silent_fallback():
     assert result["base_score"] is None
     assert result["cvss_status"] == "unsupported_version"
     assert result["available_cvss_versions"] == ["3.0"]
+    assert result["reference_cvss"] == {"version": "3.0", "base_score": 9.8, "source": "nvd@nist.gov"}
     assert result["configurations"] == []
 
 
 def test_missing_score_is_explicit():
     result = normalize_nvd_response(payload(), "CVE-2024-1234")
     assert result["cvss_status"] == "missing"
+    assert result["reference_cvss"] is None
 
 
 def test_retry_and_snapshot_replay(tmp_path):

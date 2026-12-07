@@ -23,8 +23,9 @@ Start Streamlit:
 
 Use `.venv/bin/python` instead of `.\.venv\Scripts\python.exe` on Linux. No
 PowerShell activation script is required. The first embedding-model download
-requires internet access. Enter the Gemini API key and model in the UI Settings;
-explicit cloud consent is required for live assessments.
+requires internet access for Gemini. Choose Gemini or an OpenAI-compatible
+custom endpoint and enter its API settings in **Settings**. Grant consent in
+the analysis form to use the selected provider for approved data.
 
 ## Docker
 
@@ -38,7 +39,7 @@ docker compose up -d --build app
 
 Open [http://localhost:8501](http://localhost:8501). Fresh volumes start with
 an empty inventory. Compose retains ChromaDB, review history, NVD snapshots,
-and model caches across restarts. The image contains application code and
+and embedding caches across restarts. The image contains application code and
 configuration. Orion, demo CSVs, and local runtime data stay outside the build
 context. The app runs as a non-root user and binds to localhost.
 
@@ -54,13 +55,14 @@ code changes with `docker compose up -d --build app`.
 
 ## Manual asset import
 
-1. Open **Asset Inventory → Import assets**, choose a CSV, review the preview,
+1. Open **Asset Inventory → Import assets**, choose one or more CSVs, review the combined preview,
    and click **Import assets** to write the rows.
 2. For a local demo, choose `data/private/manual-import/demo/01_demo_asset_inventory.csv`.
    For Orion baseline testing, choose `data/private/manual-import/orion/03_orion_baseline_inventory.csv`.
    These paths exist only in checkouts where the files were supplied.
 3. For document RAG, use **Upload evidence** after importing the matching asset
-   CSV. See the [local data layout](../data/README.md) for the paired evidence files.
+   CSVs. Select CSV or attributed JSONL evidence files together. See the
+   [local data layout](../data/README.md) for the paired evidence files.
 
 For an independent local Docker inventory test, put new volume names for
 `chroma-data` and `app-data` in the ignored `compose.override.yaml` and recreate

@@ -16,7 +16,6 @@ dependencies = [
     "langchain-chroma>=0.1.0",
     "langchain-huggingface[full]>=0.0.1",
     "langchain-google-genai>=1.0.0",
-    "langchain-ollama>=0.1",
     "pydantic>=2.0,<3",
     "torch>=2.2",
 ]

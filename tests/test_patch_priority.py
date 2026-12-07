@@ -90,9 +90,7 @@ def test_analyst_confirmation_requires_current_evidence_and_works_without_model(
         **group['analyst_review'], 'context_confirmed': True, 'impact': 'material',
         'evidence': [evidence_reference(evidence)],
     }, path)
-    save_report_review(report_id, 'split:example', {'partitions': [['a'], ['b']]}, path)
     records = load_report_reviews(report_id, path)
-    assert records['split:example']['partitions'] == [['a'], ['b']]
     assert not load_report_reviews('other-report', path)
     assert key != review_key({**group, 'service_scope': {'asset_ids': ['WEB']}})
     group['analyst_review'] = records[key]

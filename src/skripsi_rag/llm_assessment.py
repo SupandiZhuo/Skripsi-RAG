@@ -11,6 +11,9 @@ import os
 import re
 from enum import Enum
 from typing import Any, Dict, Literal, Mapping
+from urllib.parse import urlsplit
+
+import requests
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -23,13 +26,11 @@ from skripsi_rag.rag_retrieval import (
     retrieve_document_context, validate_group_retrieval,
 )
 
-# Model availability depends on the provider account.
+# Model availability depends on the Gemini account.
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
-# gemini is cloud processing (consent required); ollama runs locally, no data leaves the machine.
-DEFAULT_PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").strip().lower()
-DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1")
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
-SUPPORTED_PROVIDERS = ("gemini", "ollama")
+DEFAULT_PROVIDER = "gemini"
+CUSTOM_PROVIDER = "custom"
+SUPPORTED_PROVIDERS = (DEFAULT_PROVIDER, CUSTOM_PROVIDER)
 PROMPT_VERSION = "contextual-requirements-v2.0"
 
 # Exclude stored CIA baselines, expert labels, scores and contact data.
@@ -322,15 +323,47 @@ final organizational priority is calculated by explicit organizational policy.
 """
 
 
-def _build_llm(api_key: str, model: str, provider: str = DEFAULT_PROVIDER):
-    provider = (provider or "").strip().lower()
-    if provider == "gemini":
-        return ChatGoogleGenerativeAI(model=model, google_api_key=api_key, temperature=0,
-                                      timeout=60, max_retries=1)
-    if provider == "ollama":
-        from langchain_ollama import ChatOllama
-        return ChatOllama(model=model, temperature=0, base_url=OLLAMA_BASE_URL)
-    raise ValueError("Unsupported provider; use gemini or ollama")
+def _build_llm(api_key: str, model: str):
+    return ChatGoogleGenerativeAI(model=model, google_api_key=api_key, temperature=0,
+                                  timeout=60, max_retries=1)
+
+
+def custom_chat_endpoint(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    try:
+        parsed = urlsplit(url)
+        valid = (parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None
+                 and parsed.password is None and "?" not in url and "#" not in url
+                 and "\\" not in url and not any(char.isspace() for char in url))
+        parsed.port  # Check that an explicit port is valid.
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Enter an HTTP or HTTPS API URL without credentials, a query or a fragment.")
+    return url if parsed.path.endswith("/chat/completions") else url + "/chat/completions"
+
+
+def _invoke_structured(prompt, schema, payload, *, api_key, model, provider, base_url):
+    inputs = {"assessment_input": json.dumps(payload, ensure_ascii=False, allow_nan=False)}
+    if provider == DEFAULT_PROVIDER:
+        return (prompt | _build_llm(api_key, model).with_structured_output(schema)).invoke(inputs)
+    system, user = prompt.format_messages(**inputs)
+    response = requests.post(
+        custom_chat_endpoint(base_url), headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": model, "messages": [
+            {"role": "system", "content": system.content + "\nReturn only JSON matching this schema:\n"
+             + json.dumps(schema.model_json_schema(), ensure_ascii=False)},
+            {"role": "user", "content": user.content},
+        ]},
+        timeout=(10, 60), allow_redirects=False,
+    )
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"The custom provider returned HTTP {response.status_code}.")
+    try:
+        content = response.json()["choices"][0]["message"]["content"]
+    except (KeyError, TypeError, IndexError, ValueError) as exc:
+        raise ValueError("The custom provider did not return a Chat Completions message.") from exc
+    return schema.model_validate_json(content)
 
 
 def analyze_with_llm(
@@ -340,12 +373,9 @@ def analyze_with_llm(
     asset_context: Dict[str, Any],
     model: str = DEFAULT_MODEL,
     provider: str = DEFAULT_PROVIDER,
+    *, base_url: str = "",
 ) -> ContextualAssessment:
-    """Keep the existing call API, but enforce sanitized inputs and real citations.
-
-    provider="ollama" keeps organizational context on the local machine; only
-    provider="gemini" is cloud processing that requires explicit consent upstream.
-    """
+    """Assess sanitized inputs after the caller checks consent."""
     try:
         # E1 has no asset evidence; do not invent an asset to satisfy the schema.
         context = {} if asset_context == {} else build_model_context(asset_context)
@@ -353,16 +383,16 @@ def analyze_with_llm(
             raise ValueError("CVE description and NVD vector must be text")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Configure a valid model identifier")
-        if not isinstance(provider, str) or provider.strip().lower() not in SUPPORTED_PROVIDERS:
-            raise ValueError("Configure a supported provider (gemini or ollama)")
+        provider = provider.strip().lower()
+        if provider not in SUPPORTED_PROVIDERS:
+            raise ValueError("Configure Gemini or a custom provider.")
         prompt = ChatPromptTemplate.from_messages([
             ("system", TEMPLATE), ("human", "{assessment_input}"),
         ])
-        structured_llm = _build_llm(api_key, model, provider).with_structured_output(ContextualAssessment)
-        result = (prompt | structured_llm).invoke({"assessment_input": json.dumps({
+        result = _invoke_structured(prompt, ContextualAssessment, {
             "cve_description": cve_desc[:20000], "original_nvd_vector": original_vector,
             "organizational_context": context,
-        }, ensure_ascii=False, allow_nan=False)})
+        }, api_key=api_key, model=model, provider=provider, base_url=base_url)
         if not isinstance(result, ContextualAssessment):
             raise ValueError("Unrecognized structured model response")
         # Provider adapters can bypass Pydantic validation with model_construct().
@@ -469,17 +499,16 @@ def _scanner_profile_review(asset: Mapping[str, Any]) -> tuple[str | None, str]:
     return None, "Verify the missing asset criticality, internet exposure or data sensitivity before setting review urgency."
 
 
-def _analyze_scanner_review(*, model: str, scanner: dict, asset_context: dict,
-                            provider: str = "ollama", api_key: str = ""):
+def _analyze_scanner_review(*, model: str, scanner: dict, asset_context: dict, api_key: str,
+                            provider=DEFAULT_PROVIDER, base_url=""):
     prompt = ChatPromptTemplate.from_messages([
         ("system", SCANNER_REVIEW_TEMPLATE),
         ("human", "Assess the reported scanner observation using the organizational facts below. "
          "Explain the possible consequence and specific verification step.\n\n{assessment_input}"),
     ])
-    structured_llm = _build_llm(api_key, model, provider).with_structured_output(ScannerReviewAssessment)
-    return (prompt | structured_llm).invoke({"assessment_input": json.dumps({
+    return _invoke_structured(prompt, ScannerReviewAssessment, {
         "scanner": scanner, "organizational_context": asset_context,
-    }, ensure_ascii=False, allow_nan=False)})
+    }, api_key=api_key, model=model, provider=provider, base_url=base_url)
 
 
 def run_scanner_review(finding, asset, *, context_store=None, model=None,
@@ -487,15 +516,17 @@ def run_scanner_review(finding, asset, *, context_store=None, model=None,
                        api_key="", cloud_consent=False, scanner_mode="full",
                        relevance_threshold=DEFAULT_CONFIDENCE_THRESHOLD, analyzer=None,
                        document_retrieval: DocumentRetrievalResult | None = None,
-                       service_scope=None, service_assets=None) -> dict:
+                       service_scope=None, service_assets=None, base_url="") -> dict:
     """Retrieve local evidence and review a scanner finding without an NVD baseline.
 
     Cloud inference requires explicit consent and an API key; local retrieval and
     profile rules remain available independently. Scanner mode never changes CVSS.
     """
-    if provider not in SUPPORTED_PROVIDERS or scanner_mode not in {"full", "evidence_first", "rag_only", "profile_only"}:
-        raise ValueError("Invalid scanner provider or review mode")
-    model = model if model is not None else (DEFAULT_OLLAMA_MODEL if provider == "ollama" else DEFAULT_MODEL)
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ValueError("Provider must be Gemini or Custom.")
+    if scanner_mode not in {"full", "evidence_first", "rag_only", "profile_only"}:
+        raise ValueError("Invalid scanner review mode.")
+    model = model if model is not None else DEFAULT_MODEL if provider == DEFAULT_PROVIDER else ""
     record = {
         "status": "needs_evidence", "review_priority": None, "review_reason": "",
         "verification_needed": "Verify the scanner observation against the affected component and its current configuration.",
@@ -588,7 +619,7 @@ def run_scanner_review(finding, asset, *, context_store=None, model=None,
     if scanner_mode == "evidence_first" and not context["retrieved_evidence"]:
         record.update(model_review_status="skipped", model_skip_reason="no_accepted_document_evidence")
         return record
-    if provider == "gemini" and (cloud_consent is not True or not isinstance(api_key, str) or not api_key.strip()):
+    if cloud_consent is not True or not isinstance(api_key, str) or not api_key.strip():
         reason = "cloud_consent_required" if cloud_consent is not True else "api_key_required"
         record.update(model_review_status="blocked", model_skip_reason=reason)
         record["warnings"].append(reason)
@@ -604,13 +635,9 @@ def run_scanner_review(finding, asset, *, context_store=None, model=None,
     record.update(model_input=model_input, llm_provider=provider, llm_model=model,
                   prompt_version=SCANNER_REVIEW_PROMPT_VERSION)
     try:
-        if analyzer is None and provider == "ollama":
-            raw = _analyze_scanner_review(model=model, **model_input)
-        elif analyzer is None:
-            raw = _analyze_scanner_review(model=model, provider=provider, api_key=api_key, **model_input)
-        elif provider == "ollama":
-            # Preserve the historical offline/local analyzer injection contract.
-            raw = analyzer(model=model, **model_input)
+        if analyzer is None:
+            custom = {"provider": provider, "base_url": base_url} if provider == CUSTOM_PROVIDER else {}
+            raw = _analyze_scanner_review(model=model, api_key=api_key, **model_input, **custom)
         else:
             raw = analyzer(model=model, provider=provider, api_key=api_key, **model_input)
         output = ScannerReviewAssessment.model_validate(raw.model_dump() if isinstance(raw, ScannerReviewAssessment) else raw)

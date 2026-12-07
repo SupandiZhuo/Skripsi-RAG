@@ -6,7 +6,18 @@ Evaluate whether retrieved organizational evidence helps analysts choose and jus
 
 ## Scanner triage evaluation
 
-Use the same report, grouping, asset profiles, provider, model, and priority rules in **AI without documents (comparison)** and **Full AI + RAG**. Pair the group exports by report and group. Use the automated action and priority columns for model comparisons, and record analyst outcomes independently before revealing either verdict. Compare agreement on next action and urgency, whether the cited excerpt applies to the affected locations, analyst review time, and how often grouping requires a split. Include uncertain or mixed-scope findings, cases without relevant documents, and at least one confirmed and one uncertain CVE match for separate CVE workflow checks. The number of priority increases describes the rule's behavior. Independent judgments are needed to measure the quality of those changes.
+The product uses **Full AI + RAG** for scanner review. For a paired backend
+comparison, run `full` and `profile_only` with the same report, grouping, asset
+profiles, Gemini model, and priority rules. The `profile_only` run withholds
+document excerpts. Pair outputs by report and group. Use the automated action
+and priority fields for model comparisons, and record analyst outcomes
+independently before revealing either verdict.
+
+Measure agreement on next action and urgency, whether the cited excerpt applies
+to the affected detections, and analyst review time. Record groups containing
+detections that warrant different next actions. Include cases without relevant
+documents and confirmed and uncertain CVE matches. Use independent reviewer
+judgments to assess whether priority changes were appropriate.
 
 ## CVE research questions
 

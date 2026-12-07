@@ -1,6 +1,8 @@
-import pytest
+import sqlite3
+from contextlib import closing
 
-from skripsi_rag.va_grouping import resolve_groups, suggest_groups
+from skripsi_rag.review_store import load_report_reviews, review_key, save_report_review
+from skripsi_rag.va_grouping import group_findings
 from skripsi_rag.va_import import parse_acunetix_csv
 from test_va_import import HEADERS, csv_bytes, finding
 
@@ -23,14 +25,14 @@ def test_grouping_keeps_locations_and_metadata_as_occurrences():
     )
     mapping = {**_MAPPING, "https://other.example.test": "ASSET-A"}
     identifiers = [occurrence["finding_id"] for occurrence in report["findings"]]
-    groups = suggest_groups(report, mapping)
+    groups = group_findings(report, mapping)
 
     assert [group["finding_ids"] for group in groups] == [
         identifiers[:2], [identifiers[2]], [identifiers[3]], [identifiers[4]],
     ]
-    assert [group["grouping_status"] for group in groups] == ["suggested", "confirmed", "confirmed", "confirmed"]
+    assert [group["grouping_status"] for group in groups] == ["grouped", "confirmed", "confirmed", "confirmed"]
     assert [occurrence["parameter"] for occurrence in report["findings"][:2]] == ["first", "second"]
-    assert groups == suggest_groups(report, mapping)
+    assert groups == group_findings(report, mapping)
 
 
 def test_unmapped_excluded_and_missing_module_rows_are_isolated():
@@ -41,54 +43,45 @@ def test_unmapped_excluded_and_missing_module_rows_are_isolated():
         finding(Name=""),
         finding(Target="https://unknown.example.test"),
     )
-    groups = suggest_groups(report, _MAPPING)
+    groups = group_findings(report, _MAPPING)
     assert all(len(group["finding_ids"]) == 1 for group in groups)
     assert [group["grouping_status"] for group in groups] == [
         "confirmed", "confirmed", "excluded", "excluded", "unmapped",
     ]
 
 
-def test_analyst_can_confirm_or_split_suggestions():
+def test_repeated_findings_stay_in_one_group_across_nonconsecutive_rows():
     report = _parse(finding(), finding(Name="Other"), finding(Affects="/three"), finding(Affects="/four"))
-    proposed, singleton = suggest_groups(report, _MAPPING)
-    first, third, fourth = proposed["finding_ids"]
-    group_id = proposed["group_id"]
-
-    confirmed, _ = resolve_groups(report, _MAPPING, confirmed={group_id})
-    assert confirmed["grouping_status"] == "confirmed"
-    assert confirmed["group_id"] == group_id
-
-    groups = resolve_groups(report, _MAPPING, splits={group_id: [[third], [fourth, first]]})
-    assert [group["finding_ids"] for group in groups] == [[first, fourth], singleton["finding_ids"], [third]]
-    assert all(group["grouping_status"] == "confirmed" for group in groups)
-    assert len({group["group_id"] for group in groups}) == 3
-    assert groups == resolve_groups(report, _MAPPING, splits={group_id: [[first, fourth], [third]]})
+    repeated, singleton = group_findings(report, _MAPPING)
+    first, second, third, fourth = [item["finding_id"] for item in report["findings"]]
+    assert repeated["finding_ids"] == [first, third, fourth]
+    assert singleton["finding_ids"] == [second]
 
 
-def test_changed_asset_mapping_invalidates_saved_confirmation():
+def test_changed_asset_mapping_changes_group_identity():
     report = _parse(finding(), finding(Affects="/two"))
-    group, = suggest_groups(report, _MAPPING)
+    group, = group_findings(report, _MAPPING)
     new_mapping = {_TARGET: "ASSET-B"}
-    new_group, = suggest_groups(report, new_mapping)
+    new_group, = group_findings(report, new_mapping)
     assert new_group["group_id"] != group["group_id"]
-    with pytest.raises(ValueError, match="stale or unknown"):
-        resolve_groups(report, new_mapping, confirmed=[group["group_id"]])
 
 
-@pytest.mark.parametrize("edit", ["overlap", "incomplete", "foreign", "empty", "both", "malformed"])
-def test_split_cannot_duplicate_drop_or_import_occurrences(edit):
-    report = _parse(finding(), finding(Affects="/two"), finding(Affects="/three"))
-    group, = suggest_groups(report, _MAPPING)
-    first, second, third = group["finding_ids"]
-    group_id = group["group_id"]
-    partitions = {
-        "overlap": [[first, second], [second, third]],
-        "incomplete": [[first], [second]],
-        "foreign": [[first, second], ["other-report:5"]],
-        "empty": [[first, second, third], []],
-        "both": [[first], [second, third]],
-        "malformed": [first, [second, third]],
-    }
-    confirmed = [group_id] if edit == "both" else []
-    with pytest.raises(ValueError):
-        resolve_groups(report, _MAPPING, confirmed=confirmed, splits={group_id: partitions[edit]})
+def test_group_decision_is_restored_without_replaying_legacy_split(tmp_path):
+    path = tmp_path / "reviews.sqlite3"
+    report = _parse(finding(), finding(Affects="/two"))
+    report_id = report["report_id"]
+    parent, = group_findings(report, _MAPPING)
+    child, = group_findings({**report, "findings": report["findings"][:1]}, _MAPPING)
+    split_key = f"split:{parent['group_id']}"
+
+    save_report_review(report_id, review_key(parent), {"note": "Both locations reviewed."}, path)
+    save_report_review(report_id, review_key(child), {"note": "Only the first location reviewed."}, path)
+    save_report_review(report_id, split_key, {"partitions": [[item] for item in parent["finding_ids"]]}, path)
+
+    reviews = load_report_reviews(report_id, path)
+    current, = group_findings(report, _MAPPING)
+    assert reviews[review_key(current)]["note"] == "Both locations reviewed."
+    assert reviews[review_key(child)]["note"] == "Only the first location reviewed."
+    assert split_key not in reviews
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT 1 FROM reviews WHERE record_key = ?", (split_key,)).fetchone()

@@ -582,42 +582,132 @@ def test_missing_nvd_data_preserves_cve_in_scanner_review_queue(monkeypatch):
     assert queue.iloc[0]["Next Action"] == "Review"
 
 
-def test_cveless_local_model_can_cite_asset_documents_in_review(monkeypatch):
-    from skripsi_rag import llm_assessment
+def _open_mapped_report(monkeypatch, tmp_path, rows):
     import streamlit as st
+    from skripsi_rag.service_scope import save_service
+    from skripsi_rag.va_import import parse_acunetix_csv
 
-    app, calls, _ = _ready_analysis(monkeypatch)
-    _FakeVectorStore.instances["corporate_assets_v2"].records["SRV-002"]["business_criticality"] = "Medium"
+    monkeypatch.chdir(tmp_path)
+    uploaded = io.BytesIO(csv_bytes(rows, headers=list(finding())
+                                   + ["CWEList", "Parameter", "Description", "Recommendation"]))
+    uploaded.name = "scanner-only.csv"
+    report = parse_acunetix_csv(uploaded.getvalue(), uploaded.name)
+    target = report["findings"][0]["target"]
+    save_service(target, "Portal", ["SRV-002"], {asset["asset_id"]: asset for asset in ASSETS})
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
+    return _app_test(monkeypatch).run(timeout=60)
+
+
+@pytest.mark.parametrize("consent", [True, False])
+def test_scanner_uses_gemini_and_rag_with_explicit_consent(monkeypatch, tmp_path, consent):
+    from skripsi_rag import llm_assessment
+
     review_inputs = []
 
-    def analyze(*, model, scanner, asset_context):
-        review_inputs.append((model, scanner, asset_context))
+    def analyze(*, model, api_key, scanner, asset_context):
+        review_inputs.append((model, api_key, scanner, asset_context))
         evidence_id = asset_context["retrieved_evidence"][0]["evidence_id"]
         return {"impact": "material", "reason": "The portal supports business operations.",
-                "evidence_ids": [evidence_id], "verification_needed": "Confirm which component was affected."}
+                "evidence_ids": [evidence_id], "verification_needed": "Confirm which component was affected.",
+                "evidence_details": [{"evidence_id": evidence_id, "role": "potential_consequence"}]}
 
     monkeypatch.setattr(llm_assessment, "_analyze_scanner_review", analyze)
-    uploaded = io.BytesIO(csv_bytes([finding(CVEList='""', Name="Configuration finding", CWEList="CWE-200")],
-                                   headers=list(finding()) + ["CWEList"]))
-    uploaded.name = "scanner-only.csv"
-    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: uploaded)
-    app.selectbox(key="llm_provider").select("ollama").run(timeout=60)
-    app.selectbox(key="analysis_asset_select").select("SRV-002")
-    next(button for button in app.button if button.label == "Run Analysis").click().run(timeout=60)
+    monkeypatch.setitem(ASSETS[1], "is_synthetic", "true")
+    app = _open_mapped_report(monkeypatch, tmp_path, [
+        finding(CVEList="", Name="Configuration finding", CWEList="CWE-200"),
+    ])
+    assert app.selectbox(key="ai_provider").value == "Gemini"
+    assert not any(widget.key == "llm_provider" for widget in app.selectbox)
+    assert not any(widget.key == "va_scanner_mode" for widget in app.radio)
+    app.text_input(key="gemini_api_key").set_value("test-key").run(timeout=60)
+    app.checkbox(key="cloud_consent").set_value(consent)
+    batch = _run_uploaded_report(app)
+    assert batch["scanner_mode"] == "full"
+    assert batch["requested_provider"] == "gemini"
+    review = batch["cases"][0]["scanner_review"]
+    assert review["retrieval"]["accepted"]
+    assert any("Organizational evidence (RAG)" in element.value for element in app.markdown)
+    if consent:
+        (_, api_key, scanner, context), = review_inputs
+        assert api_key == "test-key"
+        assert scanner["cwe_ids"] == ["CWE-200"]
+        assert [entry["metadata"]["asset_id"] for entry in context["retrieved_evidence"]] == ["SRV-002"]
+        assert review["model_review_status"] == "accepted"
+        assert review["review_basis"] == "document_evidence"
+        assert review["evidence_ids"] == [context["retrieved_evidence"][0]["evidence_id"]]
+    else:
+        assert not review_inputs
+        assert review["model_skip_reason"] == "cloud_consent_required"
+
+
+def test_custom_scanner_endpoint_and_history_show_scans_and_group_decisions(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from skripsi_rag import llm_assessment
+
+    requests_sent = []
+
+    def post(url, **options):
+        requests_sent.append((url, options))
+        content = {"impact": "unknown", "reason": "More evidence is needed.",
+                   "evidence_ids": [], "verification_needed": "Check the documented component scope."}
+        return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"message": {"content": json.dumps(content)}}]})
+
+    monkeypatch.setattr(llm_assessment.requests, "post", post)
+    monkeypatch.setitem(ASSETS[1], "is_synthetic", "true")
+    app = _open_mapped_report(monkeypatch, tmp_path, [finding(CVEList="", Name="Configuration finding")])
+    app.selectbox(key="ai_provider").select("Custom").run(timeout=60)
+    app.text_input(key="custom_api_url").set_value("https://provider.example/v1")
+    app.text_input(key="custom_api_key").set_value("test-key")
+    app.text_input(key="custom_model").set_value("test-model").run(timeout=60)
+    next(widget for widget in app.checkbox if widget.key.startswith("custom_consent_")).check()
+    batch = _run_uploaded_report(app)
+    assert batch["cases"][0]["scanner_review"]["model_review_status"] == "accepted"
+    (url, options), = requests_sent
+    assert url.endswith("/v1/chat/completions")
+    assert options["json"]["model"] == "test-model"
+    app.text_input(key="custom_api_url").set_value("https://other.example/v1").run(timeout=60)
+    assert not next(widget for widget in app.checkbox if widget.key.startswith("custom_consent_")).value
+    next(widget for widget in app.selectbox if widget.label == "Group decision").select("Needs more evidence")
+    next(widget for widget in app.text_area if widget.label == "Review note").set_value("Confirm the scope for all detections.")
+    next(button for button in app.button if button.label == "Save group decision").click().run(timeout=60)
+    app.radio(key="nav_page").set_value("Analysis History").run(timeout=60)
     assert not app.exception
-    assert not calls["nvd"] and not calls["model"]
-    assert len(review_inputs) == 1
-    _, scanner, context = review_inputs[0]
-    assert scanner == {"title": "Configuration finding", "cwe_ids": ["CWE-200"]}
-    assert [entry["metadata"]["asset_id"] for entry in context["retrieved_evidence"]] == ["SRV-002"]
-    review = app.session_state["va_batch"]["cases"][0]["scanner_review"]
-    assert review["review_priority"] == "high"
-    assert review["review_basis"] == "document_evidence"
-    rag = next(expander for expander in app.expander if expander.label == "Retrieved Context (RAG)")
-    assert any(caption.value == "Decision evidence: Retrieved organizational documents" for caption in rag.caption)
-    assert any(caption.value == "Cited for the scanner review decision." for caption in rag.caption)
-    assert review["evidence_ids"] == [context["retrieved_evidence"][0]["evidence_id"]]
-    assert any(element.value == "Confirm which component was affected." for element in app.text)
+    runs = next(table.value for table in app.dataframe if "Accepted AI assessments" in table.value.columns)
+    assert runs["Provider"].tolist() == ["Custom"]
+    assert runs["Groups"].tolist() == [1]
+    reviews = next(table.value for table in app.dataframe if "Decision" in table.value.columns)
+    assert reviews["Decision"].tolist() == ["Needs more evidence"]
+    assert reviews["Note"].tolist() == ["Confirm the scope for all detections."]
+    assert runs["Result"].tolist() == ["Available"]
+
+    def unexpected_upload(*args, **kwargs):
+        raise AssertionError("A saved result should open without a report upload.")
+
+    import streamlit as st
+    import langchain_chroma
+    monkeypatch.setattr(st, "file_uploader", unexpected_upload)
+    reopened = _app_test(monkeypatch, "Analysis History")
+    open_chroma = Mock(side_effect=AssertionError("A saved result should not open Chroma."))
+    monkeypatch.setattr(langchain_chroma, "Chroma", open_chroma)
+    reopened.run(timeout=60)
+    reopened.button(key="history_open_result").click().run(timeout=60)
+    assert not reopened.exception
+    assert reopened.session_state.get("va_batch") is None
+    assert any(item.value == "Finding review queue" for item in reopened.subheader)
+    assert any("Organizational evidence (RAG)" in item.value for item in reopened.markdown)
+    assert any("Operational note for SRV-002" in item.proto.body for item in reopened.get("html"))
+    assert next(widget for widget in reopened.selectbox if widget.label == "Group decision").value == "Needs more evidence"
+    note = next(widget for widget in reopened.text_area if widget.label == "Review note")
+    assert note.value == "Confirm the scope for all detections."
+    note.set_value("Recorded while revisiting the saved scan.")
+    next(button for button in reopened.button if button.label == "Save group decision").click().run(timeout=60)
+    next(button for button in reopened.button if button.label == "← Back to history").click().run(timeout=60)
+    assert not reopened.exception
+    reviews = next(table.value for table in reopened.dataframe if "Decision" in table.value.columns)
+    assert reviews["Note"].tolist() == ["Recorded while revisiting the saved scan."]
+    assert len(requests_sent) == 1
+    open_chroma.assert_not_called()
 
 
 def test_scanner_inventory_conflict_is_reviewable_without_model_inference(monkeypatch):
@@ -677,9 +767,8 @@ def test_repeat_detections_group_automatically_and_share_asset_retrieval(monkeyp
     assert not calls["nvd"] and not calls["model"]
 
 
-def test_group_shows_shared_scanner_details_and_collapses_locations(monkeypatch):
-    app, calls, _ = _ready_analysis(monkeypatch)
-    _upload_scanner_findings(app, monkeypatch, [
+def test_group_shows_shared_scanner_details_and_collapses_locations(monkeypatch, tmp_path):
+    app = _open_mapped_report(monkeypatch, tmp_path, [
         finding(CVEList="", Affects="/one", Parameter="first", Description="Shared description.",
                 Recommendation="Shared recommendation."),
         finding(CVEList="", Affects="/one", Parameter="second", Description="Shared description.",
@@ -690,68 +779,89 @@ def test_group_shows_shared_scanner_details_and_collapses_locations(monkeypatch)
     batch = _run_uploaded_report(app)
     assert len(batch["cases"]) == 3
     assert not {"Finding details", "CVE assessment"} & {widget.label for widget in app.selectbox}
-    notes = next(expander for expander in app.expander if expander.label == "Scanner details")
-    assert [element.value for element in notes.markdown].count("Shared recommendation.") == 1
-    assert [element.value for element in notes.markdown].count("Shared description.") == 1
-    assert any(element.value == "A different observation." for element in notes.markdown)
-    assert {caption.value for caption in notes.caption} == {"Report rows 2, 3", "Report rows 4"}
-    locations = next(table.value for table in app.dataframe if "Parameters" in table.value.columns)
+    details = next(expander for expander in app.expander if expander.label == "Finding details")
+    descriptions = [element.proto.body for element in details.get("html")]
+    assert sum("Shared recommendation." in value for value in descriptions) == 1
+    assert sum("Shared description." in value for value in descriptions) == 1
+    assert any("A different observation." in value for value in descriptions)
+    assert {"Report rows 2, 3", "Report rows 4"} <= {caption.value for caption in details.caption}
+    locations = details.dataframe[0].value
     assert locations.to_dict("records") == [
         {"Location": "/one", "Detections": 2, "Parameters": "first, second"},
         {"Location": "/two", "Detections": 1, "Parameters": "third"},
     ]
-    original_rows = next(expander for expander in app.expander if expander.label == "Original detection rows")
-    assert len(original_rows.dataframe[0].value) == 3
-    assert sum(expander.label == "Retrieved Context (RAG)" for expander in app.expander) == 1
-    assert not calls["nvd"] and not calls["model"]
+    assert len(next(expander for expander in app.expander if expander.label == "Export review data").get("download_button")) == 3
 
 
-def test_group_selects_distinct_cve_assessments_instead_of_detections(monkeypatch):
-    app, calls, _ = _ready_analysis(monkeypatch)
-    _upload_scanner_findings(app, monkeypatch, [
+def test_group_selects_distinct_cve_assessments_instead_of_detections(monkeypatch, tmp_path):
+    from skripsi_rag import nvd_client, pipeline
+
+    fetched = []
+
+    def fetch(cve_id):
+        fetched.append(cve_id)
+        return {
+            "cve_id": cve_id, "description": "Test vulnerability description.",
+            "base_score": 9.8, "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "configurations": [], "nvd_snapshot_id": "fixture-snapshot",
+            "nvd_cvss_source": "nvd@nist.gov", "cvss_version": "3.1",
+        }, "Fixture NVD snapshot"
+
+    def offline_model(*args, **kwargs):
+        raise RuntimeError("No network in UI test")
+
+    monkeypatch.setattr(nvd_client, "fetch_cve_from_nvd", fetch)
+    monkeypatch.setattr(pipeline, "analyze_with_llm", offline_model)
+    app = _open_mapped_report(monkeypatch, tmp_path, [
         finding(CVEList="CVE-2021-44228", Affects="/one"),
         finding(CVEList="CVE-2021-44228", Affects="/two"),
         finding(CVEList="CVE-2024-1234", Affects="/three"),
     ])
+    _run_uploaded_report(app)
+    details = next(expander for expander in app.expander if expander.label == "Finding details")
+    deferred = next(table.value for table in details.dataframe if "CVE" in table.value.columns)
+    assert deferred["NVD Base CVSS"].tolist() == ["9.8 · v3.1", "9.8 · v3.1"]
+    assert deferred["Applicability"].tolist() == ["Not assessed", "Not assessed"]
+    assert deferred["Environmental CVSS"].isna().all()
+    assert deferred["Next Action"].tolist() == ["Confirm CVE asset", "Confirm CVE asset"]
+    assert fetched == ["CVE-2021-44228", "CVE-2024-1234"]
+    fetched.clear()
+    app.text_input(key="gemini_api_key").set_value("test-key").run(timeout=60)
+    next(widget for widget in app.selectbox if widget.label.startswith("Verified software asset")).select("SRV-002").run(timeout=60)
     _submit_analysis(app)
     assert not app.exception
     assert app.selectbox(key="va_cve_select").options == ["CVE-2021-44228", "CVE-2024-1234"]
-    assert not any(widget.label == "Finding details" for widget in app.selectbox)
-    assert sum(expander.label == "Retrieved Context (RAG)" for expander in app.expander) == 1
+    details = next(expander for expander in app.expander if expander.label == "Finding details")
+    cve_table = next(table.value for table in details.dataframe if "CVE" in table.value.columns)
+    assert cve_table["CVE"].tolist() == ["CVE-2021-44228", "CVE-2024-1234"]
+    assert cve_table["NVD Base CVSS"].tolist() == ["9.8 · v3.1", "9.8 · v3.1"]
     app.selectbox(key="va_cve_select").select("CVE-2024-1234").run(timeout=60)
     assert not app.exception
     assert app.session_state["analysis_record"].cve_id == "CVE-2024-1234"
-    assert len(calls["model"]) == 2
+    assert fetched == ["CVE-2021-44228", "CVE-2024-1234"]
 
 
-def test_optional_split_preserves_detections_and_distinct_checks_with_same_cwe(monkeypatch):
-    app, calls, _ = _ready_analysis(monkeypatch)
-    scanner_rows = [
+def test_fixed_groups_keep_all_detections_and_distinct_checks(monkeypatch, tmp_path):
+    app = _open_mapped_report(monkeypatch, tmp_path, [
         finding(CVEList="", CWEList="CWE-200", Affects="/same", Parameter="first"),
         finding(CVEList="", CWEList="CWE-200", Affects="/same", Parameter="second"),
         finding(CVEList="", CWEList="CWE-200", Affects="/different"),
         finding(CVEList="", CWEList="CWE-200", Affects="/same", ModuleName="different-check"),
-    ]
-    _upload_scanner_findings(app, monkeypatch, scanner_rows)
+    ])
     batch = _run_uploaded_report(app)
-    original_ids = [item["finding_id"] for item in batch["report"]["findings"]]
-    original_group = next(group for group in batch["groups"] if len(group["finding_ids"]) == 3)
-    app.selectbox(key="va_group_select").select(original_group["group_id"]).run(timeout=60)
-    more = next(expander for expander in app.expander if expander.label == "More actions")
-    assert not more.proto.expanded
-    more.multiselect(key=f"va_group_split_occurrences_{original_group['group_id']}").set_value(
-        [original_ids[1]]
-    ).run(timeout=60)
-    more = next(expander for expander in app.expander if expander.label == "More actions")
-    more.button(key="va_group_split_selected").click().run(timeout=60)
+    ids = [item["finding_id"] for item in batch["report"]["findings"]]
+    assert {tuple(group["finding_ids"]) for group in batch["groups"]} == {tuple(ids[:3]), (ids[3],)}
+    app.selectbox(key="va_group_select").select(batch["groups"][0]["group_id"]).run(timeout=60)
     assert not app.exception
-    batch = app.session_state["va_batch"]
-    assert {frozenset(group["finding_ids"]) for group in batch["groups"]} == {
-        frozenset([original_ids[0], original_ids[2]]), frozenset([original_ids[1]]), frozenset([original_ids[3]]),
-    }
-    assert len(_review_queue(app)) == 3
-    assert len(batch["cases"]) == len(original_ids)
-    assert not calls["nvd"] and not calls["model"]
+    assert not any(expander.label == "More actions" for expander in app.expander)
+    assert not any(widget.label == "Choose additional information" for widget in app.selectbox)
+    details = next(expander for expander in app.expander if expander.label == "Finding details")
+    assert not details.proto.expanded
+    assert details.dataframe[0].value.to_dict("records") == [
+        {"Location": "/same", "Detections": 2, "Parameters": "first, second"},
+        {"Location": "/different", "Detections": 1, "Parameters": ""},
+    ]
+    assert len(batch["cases"]) == len(ids)
 
 
 @pytest.mark.parametrize(("status", "label"), [
@@ -795,27 +905,25 @@ def test_inventory_search_filters_real_records(monkeypatch):
     assert list(table["Asset ID"]) == ["SRV-002"]
 
 
-def test_asset_csv_preview_then_import_preserves_blank_fields_and_skips_invalid_rows(monkeypatch):
-    import streamlit as st
-
-    uploaded = io.BytesIO(
-        b"asset_id,asset_name,environment,scan_target\n"
-        b"SRV-003,New service,production,\n"
-        b"SRV-002,Renamed portal,,https://portal.example.test\n"
-        b"SRV-004,,production,\n"
-    )
-    uploaded.name = "assets.csv"
-    monkeypatch.setattr(
-        st, "file_uploader", lambda *args, **kwargs: uploaded if kwargs.get("key") == "asset_csv_upload" else None,
-    )
+def test_asset_csv_batch_previews_and_imports_only_valid_rows(monkeypatch):
     app = _app_test(monkeypatch, "Asset Inventory").run(timeout=60)
     records = _FakeVectorStore.instances["corporate_assets_v2"].records
     app.button(key="import_assets").click().run(timeout=60)
+    uploader = app.get("file_uploader")[0]
+    assert uploader.accept_multiple_files
+    uploader.set_value([
+        ("new.csv", b"asset_id,asset_name,environment\nSRV-003,New service,production\nSRV-004,,production\n",
+         "text/csv"),
+        ("updates.csv", b"asset_id,asset_name,environment,scan_target\n"
+         b"SRV-002,Renamed portal,,https://portal.example.test\n", "text/csv"),
+        ("invalid.csv", b"unexpected_column\nvalue\n", "text/csv"),
+    ]).run(timeout=60)
 
     assert not app.exception
     assert "SRV-003" not in records and records["SRV-002"]["asset_name"] == "Corporate Web Portal"
     preview = next(item.value for item in app.dataframe if "Action" in item.value.columns)
-    assert preview["Action"].tolist() == ["Add", "Update", "Invalid"]
+    assert preview["Source file"].tolist() == ["new.csv", "new.csv", "updates.csv", "invalid.csv"]
+    assert preview["Action"].tolist() == ["Add", "Invalid", "Update", "Invalid file"]
     app.button(key="confirm_asset_import").click().run(timeout=60)
 
     assert not app.exception
@@ -828,24 +936,14 @@ def test_asset_csv_preview_then_import_preserves_blank_fields_and_skips_invalid_
     assert len(records) == 3
 
 
-def test_evidence_csv_is_optional_and_writes_only_linked_rows_after_confirmation(monkeypatch):
-    import streamlit as st
+def test_mixed_evidence_files_import_linked_rows_after_confirmation(monkeypatch):
     from skripsi_rag import context_csv
 
-    uploaded = io.BytesIO(
-        b"asset_id,source_reference,last_updated,is_synthetic,content,title\n"
-        b"SRV-002,ops/portal,2026-10-01,true,Portal operates customer service.,Portal scope\n"
-        b"OTHER,ops/unmapped,2026-10-01,true,This asset is missing.,Unknown scope\n"
-    )
-    uploaded.name = "evidence.csv"
-    monkeypatch.setattr(
-        st, "file_uploader", lambda *args, **kwargs: uploaded if kwargs.get("key") == "evidence_csv_upload" else None,
-    )
     imported = []
 
     def capture_import(records, asset_ids, **kwargs):
-        imported.extend(record["asset_id"] for record in records)
-        assert "SRV-002" in asset_ids
+        imported.append([(record["asset_id"], record["source_reference"]) for record in records])
+        assert {"SRV-001", "SRV-002"} <= asset_ids
 
     monkeypatch.setattr(context_csv, "import_evidence_records", capture_import)
     app = _app_test(monkeypatch, "Asset Inventory").run(timeout=60)
@@ -853,14 +951,27 @@ def test_evidence_csv_is_optional_and_writes_only_linked_rows_after_confirmation
     assert not any(button.key == "confirm_evidence_import" for button in app.button)
 
     app.button(key="upload_evidence").click().run(timeout=60)
+    uploader = app.get("file_uploader")[0]
+    assert uploader.accept_multiple_files
+    uploader.set_value([
+        ("portal.csv", b"asset_id,source_reference,last_updated,is_synthetic,content,title\n"
+         b"SRV-002,ops/portal,2026-10-01,true,Portal operates customer service.,Portal scope\n"
+         b"OTHER,ops/unmapped,2026-10-01,true,This asset is missing.,Unknown scope\n", "text/csv"),
+        ("database.jsonl", json.dumps({
+            "asset_id": "SRV-001", "source_id": "ops", "document_id": "db-scope",
+            "source": "Database operations", "source_reference": "ops/db", "last_updated": "2026-10-01",
+            "is_synthetic": True, "content": "Records are retained for settlement.",
+        }).encode(), "application/jsonl"),
+    ]).run(timeout=60)
     assert not app.exception
     preview = next(item.value for item in app.dataframe if "Source reference" in item.value.columns)
-    assert preview["Status"].tolist() == ["Ready", "Invalid"]
+    assert preview["Source file"].tolist() == ["portal.csv", "portal.csv", "database.jsonl"]
+    assert preview["Status"].tolist() == ["Ready", "Invalid", "Ready"]
     assert not imported
 
     app.button(key="confirm_evidence_import").click().run(timeout=60)
     assert not app.exception
-    assert imported == ["SRV-002"]
+    assert imported == [[("SRV-002", "ops/portal"), ("SRV-001", "ops/db")]]
 
 
 def test_scan_target_is_preselected_only_for_a_unique_exact_inventory_match(monkeypatch):

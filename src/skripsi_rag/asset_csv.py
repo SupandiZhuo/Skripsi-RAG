@@ -88,8 +88,11 @@ def _row_changes(row):
 
 def preview_asset_import(content: bytes, assets) -> list[dict]:
     """Validate uploads row by row. Empty optional cells do not overwrite inventory."""
-    rows = _read_csv(content)
-    existing = {record["asset_id"]: dict(record) for record in assets}
+    existing = {record["asset_id"]: record for record in assets}
+    return _preview_asset_rows(_read_csv(content), existing)
+
+
+def _preview_asset_rows(rows, existing):
     counts = Counter(row.get("asset_id", "").strip() for _, row, _ in rows)
     previews = []
     for row_number, row, width_matches in rows:
@@ -116,8 +119,28 @@ def preview_asset_import(content: bytes, assets) -> list[dict]:
     return previews
 
 
-def apply_asset_import(content: bytes, vector_store, *, expected_preview=None) -> list[dict]:
-    """Recheck against exact inventory records, then upsert the accepted changes."""
+def preview_asset_files(files, assets) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Preview several CSVs against one inventory and reject cross-file ID conflicts."""
+    existing = {record["asset_id"]: record for record in assets}
+    previews, file_errors = [], []
+    file_counts = Counter()
+    for filename, content in files:
+        try:
+            rows = _read_csv(content)
+        except ValueError as exc:
+            file_errors.append((filename, str(exc)))
+            continue
+        file_counts.update({row.get("asset_id", "").strip() for _, row, _ in rows})
+        previews.extend({**row, "source_file": filename} for row in _preview_asset_rows(rows, existing))
+    for row in previews:
+        if row["asset_id"] and file_counts[row["asset_id"]] > 1:
+            row["action"] = "invalid"
+            row["errors"].append("asset_id appears in more than one selected file.")
+            row["fields"] = {}
+    return previews, file_errors
+
+
+def _inventory_snapshot(vector_store):
     snapshot = vector_store.get(include=["metadatas"])
     ids = snapshot["ids"]
     assets = snapshot["metadatas"]
@@ -126,12 +149,31 @@ def apply_asset_import(content: bytes, vector_store, *, expected_preview=None) -
         for doc_id, record in zip(ids, assets)
     ):
         raise RuntimeError("Inventory snapshot is invalid. Refresh before retrying.")
-    preview = preview_asset_import(content, assets)
+    return assets
+
+
+def apply_asset_import(content: bytes, vector_store, *, expected_preview=None) -> list[dict]:
+    """Recheck against exact inventory records, then upsert the accepted changes."""
+    preview = preview_asset_import(content, _inventory_snapshot(vector_store))
     if expected_preview is not None and preview != expected_preview:
         raise ValueError("Inventory changed since preview. Review the updated rows before importing.")
+    _write_asset_changes(preview, vector_store)
+    return preview
+
+
+def apply_asset_files(files, vector_store, *, expected_preview=None) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Recheck the entire batch before writing any inventory rows."""
+    preview = preview_asset_files(files, _inventory_snapshot(vector_store))
+    if expected_preview is not None and preview != expected_preview:
+        raise ValueError("Inventory changed since preview. Review the updated rows before importing.")
+    _write_asset_changes(preview[0], vector_store)
+    return preview
+
+
+def _write_asset_changes(preview, vector_store):
     changes = [row for row in preview if row["action"] in {"add", "update"}]
     if not changes:
-        return preview
+        return
 
     documents = []
     for row in changes:
@@ -139,15 +181,17 @@ def apply_asset_import(content: bytes, vector_store, *, expected_preview=None) -
         doc.metadata.update(row["fields"])
         documents.append(doc)
     ids = [document_id(row["asset_id"]) for row in changes]
-    vector_store.add_documents(documents=documents, ids=ids)
-    persisted = vector_store.get(ids=ids, include=["metadatas", "documents"])
-    by_id = {
-        doc_id: (metadata, content)
-        for doc_id, metadata, content in zip(persisted["ids"], persisted["metadatas"], persisted["documents"])
-    }
-    if any(by_id.get(doc_id) != (doc.metadata, doc.page_content) for doc_id, doc in zip(ids, documents)):
-        raise RuntimeError("Asset import could not be verified. Refresh inventory before retrying.")
-    return preview
+    for start in range(0, len(ids), MAX_ASSET_ROWS):
+        batch_ids = ids[start:start + MAX_ASSET_ROWS]
+        batch_docs = documents[start:start + MAX_ASSET_ROWS]
+        vector_store.add_documents(documents=batch_docs, ids=batch_ids)
+        persisted = vector_store.get(ids=batch_ids, include=["metadatas", "documents"])
+        by_id = {
+            doc_id: (metadata, content)
+            for doc_id, metadata, content in zip(persisted["ids"], persisted["metadatas"], persisted["documents"])
+        }
+        if any(by_id.get(doc_id) != (doc.metadata, doc.page_content) for doc_id, doc in zip(batch_ids, batch_docs)):
+            raise RuntimeError("Asset import could not be verified. Refresh inventory before retrying.")
 
 
 def suggest_asset_id(target: str, assets) -> str:

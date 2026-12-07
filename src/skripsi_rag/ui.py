@@ -21,13 +21,16 @@ from skripsi_rag.rag_retrieval import (
     list_all_assets,
     update_asset_metadata,
 )
-from skripsi_rag.llm_assessment import (DEFAULT_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_PROVIDER,
-                                       scanner_output_quality_issue)
+from skripsi_rag.llm_assessment import (
+    CUSTOM_PROVIDER, DEFAULT_MODEL, DEFAULT_PROVIDER, custom_chat_endpoint, scanner_output_quality_issue,
+)
 from skripsi_rag.va_import import parse_acunetix_csv, findings_preview, results_csv
 from skripsi_rag.va_batch import batch_rows, case_history_record, group_rows, occurrence_rows, run_va_batch
-from skripsi_rag.va_grouping import suggest_groups
 from skripsi_rag.service_scope import load_services, save_service, validate_members
-from skripsi_rag.review_store import evidence_reference, load_report_reviews, review_key, save_report_review
+from skripsi_rag.review_store import (
+    evidence_reference, load_report_reviews, load_scan_result, load_scanner_history,
+    review_key, save_report_review, save_scan_run,
+)
 from skripsi_rag.review_workspace import (
     evidence_partition, filter_groups, queue_status, rag_outcome, review_next_action, scanner_summary,
 )
@@ -46,8 +49,8 @@ from skripsi_rag.assessment_history import (
     save_assessment,
 )
 from skripsi_rag.asset_schema_v2 import ALLOWED_VALUES
-from skripsi_rag.asset_csv import apply_asset_import, asset_csv_template, preview_asset_import, suggest_asset_id
-from skripsi_rag.context_csv import (evidence_csv_template, import_evidence_records, preview_evidence_csv, preview_evidence_jsonl)
+from skripsi_rag.asset_csv import apply_asset_files, asset_csv_template, preview_asset_files, suggest_asset_id
+from skripsi_rag.context_csv import evidence_csv_template, import_evidence_records, preview_evidence_files
 from skripsi_rag.ingest_assets import (
     CHROMA_PERSIST_DIR,
     COLLECTION_NAME_V2,
@@ -210,21 +213,6 @@ def load_context_db():
     )
 
 
-inventory_missing = False
-try:
-    with st.spinner("Loading asset database and Hugging Face embeddings (first run may download model files)...", show_time=False):
-        vector_store = load_vector_db()
-    inventory_count = len(vector_store.get(include=["metadatas"]).get("ids") or [])
-    db_status = "Ready" if inventory_count else "Empty inventory"
-except NotFoundError:
-    vector_store = None
-    inventory_missing = True
-    db_status = "Empty inventory"
-except Exception as e:
-    vector_store = None
-    db_status = f"Error: {e}"
-
-
 @st.cache_data(ttl="5m")
 def load_all_assets_metadata() -> list[dict]:
     """Load every asset metadata record from ChromaDB (small dataset)."""
@@ -251,6 +239,22 @@ if _nav_target:
 if st.session_state.get("nav_page") not in PAGE_OPTIONS:
     st.session_state.nav_page = "Vulnerability Analysis"
 
+vector_store = None
+inventory_missing = False
+db_status = None
+if st.session_state.nav_page != "Analysis History":
+    try:
+        with st.spinner("Loading asset database and Hugging Face embeddings (first run may download model files)...", show_time=False):
+            vector_store = load_vector_db()
+        inventory_count = len(vector_store.get(include=["metadatas"]).get("ids") or [])
+        db_status = "Ready" if inventory_count else "Empty inventory"
+    except NotFoundError:
+        inventory_missing = True
+        db_status = "Empty inventory"
+    except Exception as exc:
+        vector_store = None
+        db_status = f"Error: {exc}"
+
 
 def _asset_label(asset: dict) -> str:
     asset_id = asset.get("asset_id", "?")
@@ -274,27 +278,26 @@ with st.sidebar:
     )
     with st.container(key="sidebar_settings"):
         with st.expander(":material/settings: Settings", expanded=False):
-            provider = st.selectbox(
-                "Model provider", ("gemini", "ollama"), key="llm_provider",
-                index=1 if DEFAULT_PROVIDER == "ollama" else 0,
-                help="ollama runs locally: organizational context never leaves this machine and no API key is needed.",
-            )
-            if provider == "gemini":
+            provider_label = st.selectbox("AI provider", ("Gemini", "Custom"), key="ai_provider")
+            if provider_label == "Custom":
+                provider = CUSTOM_PROVIDER
+                base_url = st.text_input("API URL", placeholder="https://provider.example/v1", key="custom_api_url")
+                api_key = st.text_input("API key", type="password", key="custom_api_key")
+                model_name = st.text_input("Model name", key="custom_model")
+                st.caption("Use an OpenAI-compatible Chat Completions API.")
+            else:
+                provider = DEFAULT_PROVIDER
+                base_url = ""
                 api_key = st.text_input("Gemini API Key", type="password", key="gemini_api_key")
                 model_name = st.text_input("Gemini model", value=DEFAULT_MODEL, key="gemini_model")
-            else:
-                api_key = ""
-                model_name = st.text_input("Ollama model", value=DEFAULT_OLLAMA_MODEL, key="ollama_model")
-                st.caption("Requires a running local Ollama server; no cloud transfer of context.")
             confidence_threshold = st.slider(
                 "Retrieval relevance threshold", min_value=0.0, max_value=1.0,
                 value=DEFAULT_CONFIDENCE_THRESHOLD, step=0.05,
                 help="Only relevant documents for the selected asset may enter model context.",
             )
-            st.caption("Light / Dark theme: use the ⋮ menu at the top right.")
-            st.caption(f"Inventory collection: {COLLECTION_NAME_V2}")
-        status_class = "db-ready" if db_status == "Ready" else "db-error"
-        st.html(f'<div class="db-status {status_class}">● ChromaDB {escape(db_status)}</div>')
+        if db_status is not None:
+            status_class = "db-ready" if db_status == "Ready" else "db-error"
+            st.html(f'<div class="db-status {status_class}">● ChromaDB {escape(db_status)}</div>')
 
 st.html(APP_LAYOUT_STYLES)
 
@@ -463,25 +466,25 @@ def _reset_analysis_after_import():
 def _render_asset_import(assets):
     st.download_button("Download asset CSV template", asset_csv_template(),
                        file_name="asset_inventory_template.csv", mime="text/csv")
-    uploaded = st.file_uploader("Asset CSV", type=["csv"], key="asset_csv_upload")
-    if uploaded is None:
+    uploads = st.file_uploader("Asset CSV files", type=["csv"], accept_multiple_files=True, key="asset_csv_upload")
+    if not uploads:
         return
 
-    content = uploaded.getvalue()
-    try:
-        preview = preview_asset_import(content, assets)
-    except ValueError as exc:
-        st.error(str(exc))
-        return
-    st.dataframe(pd.DataFrame([
-        {"Row": item["row_number"], "Asset ID": item["asset_id"], "Asset name": item["asset_name"],
+    files = [(upload.name, upload.getvalue()) for upload in uploads]
+    preview, file_errors = preview_asset_files(files, assets)
+    rows = [
+        {"Source file": item["source_file"], "Row": item["row_number"],
+         "Asset ID": item["asset_id"], "Asset name": item["asset_name"],
          "Action": item["action"].capitalize(), "Details": " ".join(item["errors"])}
         for item in preview
-    ]), hide_index=True, width="stretch")
+    ]
+    rows.extend({"Source file": name, "Row": None, "Asset ID": "", "Asset name": "",
+                 "Action": "Invalid file", "Details": error} for name, error in file_errors)
+    st.dataframe(pd.DataFrame(rows).astype({"Row": "Int64"}), hide_index=True, width="stretch")
     changes = sum(item["action"] in {"add", "update"} for item in preview)
-    invalid = sum(item["action"] == "invalid" for item in preview)
-    if invalid:
-        st.caption(f"{invalid} invalid rows will be skipped.")
+    has_errors = bool(file_errors) or any(item["action"] == "invalid" for item in preview)
+    if has_errors:
+        st.caption("Invalid files and rows will be skipped.")
     if vector_store is None and not inventory_missing:
         st.warning("The asset inventory is unavailable.")
     if not st.button("Import assets", key="confirm_asset_import", type="primary",
@@ -497,7 +500,7 @@ def _render_asset_import(assets):
                 embedding_function=HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME),
                 create_collection_if_not_exists=True,
             )
-        applied = apply_asset_import(content, store, expected_preview=preview)
+        applied, _ = apply_asset_files(files, store, expected_preview=(preview, file_errors))
     except ValueError as exc:
         load_all_assets_metadata.clear()
         st.error(str(exc))
@@ -515,7 +518,7 @@ def _render_asset_import(assets):
     added = sum(item["action"] == "add" for item in applied)
     updated = sum(item["action"] == "update" for item in applied)
     st.session_state.inventory_import_notice = f"Added {added} assets and updated {updated}."
-    if not invalid:
+    if not has_errors:
         st.session_state.inventory_upload_mode = ""
     st.rerun()
 
@@ -550,21 +553,23 @@ def _render_evidence_import(assets):
     if not assets or vector_store is None:
         st.info("Import assets before uploading their evidence.")
         return
-    st.caption("Upload CSV or original attributed JSONL. Import assets first; IDs must match exactly. "
+    st.caption("Import assets first and use exact asset IDs. "
                "Use one format per source to avoid duplicate evidence. Keep synthetic test evidence separate.")
-    uploaded = st.file_uploader("Evidence CSV or JSONL", type=["csv", "jsonl"], key="evidence_csv_upload")
-    if uploaded is None:
+    uploads = st.file_uploader("Evidence CSV or JSONL files", type=["csv", "jsonl"],
+                               accept_multiple_files=True, key="evidence_csv_upload")
+    if not uploads:
         return
-    try:
-        preview_fn = preview_evidence_jsonl if uploaded.name.lower().endswith(".jsonl") else preview_evidence_csv
-        preview = preview_fn(uploaded.getvalue(), {asset["asset_id"] for asset in assets})
-    except ValueError as exc:
-        st.error(str(exc))
-        return
-    st.dataframe(pd.DataFrame(preview.rows), hide_index=True, width="stretch")
-    invalid = len(preview.rows) - len(preview.records)
-    if invalid:
-        st.caption(f"{invalid} invalid rows will be skipped.")
+    files = [(upload.name, upload.getvalue()) for upload in uploads]
+    preview = preview_evidence_files(files, {asset["asset_id"] for asset in assets})
+    rows = preview.rows + [
+        {"Source file": name, "Row": None, "Asset ID": "", "Title": "",
+         "Source reference": "", "Status": "Invalid file", "Detail": error}
+        for name, error in preview.file_errors
+    ]
+    st.dataframe(pd.DataFrame(rows).astype({"Row": "Int64"}), hide_index=True, width="stretch")
+    has_errors = bool(preview.file_errors) or len(preview.rows) != len(preview.records)
+    if has_errors:
+        st.caption("Invalid files and rows will be skipped.")
     if not st.button("Import evidence", key="confirm_evidence_import", type="primary",
                      disabled=not preview.records):
         return
@@ -584,14 +589,14 @@ def _render_evidence_import(assets):
         st.error(str(exc))
         return
     except Exception as exc:
-        st.error(f"Evidence import failed ({type(exc).__name__}). Review the file before retrying.")
+        st.error(f"Evidence import failed ({type(exc).__name__}). Review the files before retrying.")
         return
     finally:
         indexing_status.empty()
     load_context_db.clear()
     _reset_analysis_after_import()
     st.session_state.inventory_import_notice = f"Imported {len(preview.records)} evidence documents in {format_duration(time.monotonic() - index_start)}."
-    if not invalid:
+    if not has_errors:
         st.session_state.inventory_upload_mode = ""
     st.rerun()
 
@@ -664,87 +669,63 @@ def _new_analysis():
     st.session_state.pop("va_preselected_asset", None)
 
 
-def _render_analysis_result(*, summary_only=False, details_only=False):
-    """Render exclusively from session state so reruns never erase the results."""
+def _render_analysis_result():
+    """Render the selected CVE summary from the session state."""
     result = st.session_state.analysis_result
+    asset = result["asset_metadata"]
+    st.caption(f"{_asset_label(asset)}  |  {result['cve_id']}")
+    priority, base, environmental = st.columns([1.4, 1, 1])
+    labels = {"P1": "Urgent", "P2": "High", "P3": "Medium", "P4": "Low"}
+    remediation_priority = result.get("priority")
+    investigation = result.get("investigation_priority")
+    if remediation_priority:
+        priority_text = f"{remediation_priority} — {labels.get(remediation_priority, '')}"
+        priority_note = "Organizational remediation priority"
+    elif investigation:
+        priority_text = f"{investigation} — Investigate"
+        priority_note = "Investigation priority only · applicability not confirmed"
+    else:
+        priority_text = "Not Applicable" if result.get("applicability") == "Not Applicable" else "Undetermined"
+        priority_note = "No organizational remediation priority assigned"
+    priority_class = {"P1": " priority", "P2": " priority priority-p2", "P3": " priority priority-p3", "P4": " priority priority-p4"}.get(remediation_priority, "")
+    priority.html(
+        '<div class="result-card' + priority_class + '">'
+        '<div class="card-label">Organizational Priority</div>'
+        f'<strong>{escape(priority_text)}</strong><div class="card-note">{escape(priority_note)}</div></div>'
+    )
+    for column, label, value, severity, source in (
+        (base, "Base CVSS", result.get("base_score"), result.get("base_severity", "—"), result.get("base_source", "NVD")),
+        (environmental, "Environmental CVSS", result.get("context_score"), result.get("environmental_severity", "—"), "Deterministic · CR / IR / AR"),
+    ):
+        score_text = f"{value:.1f}" if value is not None else "—"
+        severity_class = {"Critical": "severity-critical", "High": "severity-high", "Medium": "severity-medium", "Low": "severity-low"}.get(severity, "")
+        column.html(f'<div class="result-card"><div class="card-label">{escape(label)}</div>'
+                    f'<div class="score">{escape(score_text)}</div><span class="severity-badge {severity_class}">{escape(str(severity))}</span>'
+                    f'<div class="card-note">Technical severity · {escape(str(source))}</div></div>')
+    with st.container(border=True):
+        status = result.get("applicability", "Unknown")
+        with st.container(horizontal=True):
+            st.markdown("**Applicability**")
+            st.badge(status, color="green" if status == "Confirmed" else "gray")
+        if status == "Unknown":
+            st.caption("Unknown — not confirmed. Investigation priority is not remediation priority.")
+        st.write(result.get("applicability_explanation", ""))
+        if status == "Not Applicable":
+            st.caption("CVSS describes technical vulnerability severity; it does not imply this asset is affected.")
     model_output = result.get("model_output", {})
-    if not details_only:
-        asset = result["asset_metadata"]
-        st.caption(f"{_asset_label(asset)}  |  {result['cve_id']}")
-        priority, base, environmental = st.columns([1.4, 1, 1])
-        labels = {"P1": "Urgent", "P2": "High", "P3": "Medium", "P4": "Low"}
-        remediation_priority = result.get("priority")
-        investigation = result.get("investigation_priority")
-        if remediation_priority:
-            priority_text = f"{remediation_priority} — {labels.get(remediation_priority, '')}"
-            priority_note = "Organizational remediation priority"
-        elif investigation:
-            priority_text = f"{investigation} — Investigate"
-            priority_note = "Investigation priority only · applicability not confirmed"
-        else:
-            priority_text = "Not Applicable" if result.get("applicability") == "Not Applicable" else "Undetermined"
-            priority_note = "No organizational remediation priority assigned"
-        priority_class = {"P1": " priority", "P2": " priority priority-p2", "P3": " priority priority-p3", "P4": " priority priority-p4"}.get(remediation_priority, "")
-        priority.html(
-            '<div class="result-card' + priority_class + '">'
-            '<div class="card-label">Organizational Priority</div>'
-            f'<strong>{escape(priority_text)}</strong><div class="card-note">{escape(priority_note)}</div></div>'
-        )
-        for column, label, value, severity, source in (
-            (base, "Base CVSS", result.get("base_score"), result.get("base_severity", "—"), result.get("base_source", "NVD")),
-            (environmental, "Environmental CVSS", result.get("context_score"), result.get("environmental_severity", "—"), "Deterministic · CR / IR / AR"),
-        ):
-            score_text = f"{value:.1f}" if value is not None else "—"
-            severity_class = {"Critical": "severity-critical", "High": "severity-high", "Medium": "severity-medium", "Low": "severity-low"}.get(severity, "")
-            column.html(f'<div class="result-card"><div class="card-label">{escape(label)}</div>'
-                        f'<div class="score">{escape(score_text)}</div><span class="severity-badge {severity_class}">{escape(str(severity))}</span>'
-                        f'<div class="card-note">Technical severity · {escape(str(source))}</div></div>')
-        with st.container(border=True):
-            status = result.get("applicability", "Unknown")
-            with st.container(horizontal=True):
-                st.markdown("**Applicability**")
-                st.badge(status, color="green" if status == "Confirmed" else "gray")
-            if status == "Unknown":
-                st.caption("Unknown — not confirmed. Investigation priority is not remediation priority.")
-            st.write(result.get("applicability_explanation", ""))
-            if status == "Not Applicable":
-                st.caption("CVSS describes technical vulnerability severity; it does not imply this asset is affected.")
-        model_output = result.get("model_output", {})
-        if model_output:
-            st.markdown("**Environmental Requirements**")
-            for column, label, field in zip(st.columns(3), ("Confidentiality (CR)", "Integrity (IR)", "Availability (AR)"),
-                                            ("confidentiality_requirement", "integrity_requirement", "availability_requirement")):
-                code = model_output.get(field, "X")
-                value = {"H": "High", "M": "Medium", "L": "Low", "X": "Not Defined"}.get(code, "Not Defined")
-                requirement_class = {"H": "requirement-high", "M": "requirement-medium", "L": "requirement-low"}.get(code, "")
-                column.html(f'<div class="result-card requirement-card {requirement_class}"><div class="card-label">{escape(label)}</div>'
-                            f'<strong>{escape(value)}</strong></div>')
-            st.html('<div class="summary-card"><strong>AI Assessment Summary</strong>'
-                    f'<p>{escape(str(model_output.get("justification", "No model summary available.")))}</p></div>')
-        else:
-            st.info("No validated model assessment is available for this case; CR/IR/AR have not been assigned.")
-    if not summary_only:
-        with st.expander("Justification Details"):
-            st.write(result.get("priority_explanation", ""))
-            st.caption(f"Priority status: {result.get('priority_status', 'Unknown')}")
-            st.markdown("**Independent CR / IR / AR reasons and cited evidence**")
-            st.json(model_output.get("metric_reasons", {}))
-            st.markdown("**Remediation**")
-            st.write(model_output.get("remediation", ""))
-            st.caption(f"Model priority suggestion (not the deterministic result): {result.get('llm_priority', '—')}")
-            st.json(result.get("priority_result", {}))
-        with st.expander("Technical Details (CVSS, CPE, etc.)"):
-            st.code(f"Base: {result.get('vector_string', '')}\nEnvironmental: {result.get('modified_vector', '')}", language="text")
-            st.write(result.get("nvd_description", ""))
-            st.json(result.get("applicability_evidence", []))
-            st.markdown("**NVD source and snapshot provenance**")
-            st.json(result.get("evidence", {}).get("nvd", {}))
-            st.markdown("**Validated model output**")
-            st.json(model_output)
-            st.markdown("**Exact model context (sanitized)**")
-            st.json(result.get("evidence", {}).get("model_context", {}))
-    if details_only:
-        return
+    if model_output:
+        st.markdown("**Environmental Requirements**")
+        for column, label, field in zip(st.columns(3), ("Confidentiality (CR)", "Integrity (IR)", "Availability (AR)"),
+                                        ("confidentiality_requirement", "integrity_requirement", "availability_requirement")):
+            code = model_output.get(field, "X")
+            value = {"H": "High", "M": "Medium", "L": "Low", "X": "Not Defined"}.get(code, "Not Defined")
+            requirement_class = {"H": "requirement-high", "M": "requirement-medium", "L": "requirement-low"}.get(code, "")
+            column.html(f'<div class="result-card requirement-card {requirement_class}"><div class="card-label">{escape(label)}</div>'
+                        f'<strong>{escape(value)}</strong></div>')
+        st.html('<div class="summary-card"><strong>AI Assessment Summary</strong>'
+                f'<p>{escape(str(model_output.get("justification", "No model summary available.")))}</p></div>')
+    else:
+        st.info("No validated model assessment is available for this case; CR/IR/AR have not been assigned.")
     record = st.session_state.analysis_record
     if st.session_state.get("analysis_saved"):
         st.success("Assessment saved to history.")
@@ -761,47 +742,6 @@ def _render_analysis_result(*, summary_only=False, details_only=False):
 
 
 
-def _request_group_split(parent_id, finding_ids, replacement):
-    splits = st.session_state.va_group_splits
-    partitions = splits.get(parent_id, [finding_ids])
-    if finding_ids in partitions:
-        index = partitions.index(finding_ids)
-        updated = [*partitions[:index], *replacement, *partitions[index + 1:]]
-        report_id = st.session_state.va_batch["report"]["report_id"]
-        try:
-            save_report_review(report_id, f"split:{parent_id}", {"partitions": updated})
-        except (OSError, sqlite3.Error):
-            st.error("The split could not be saved. Try again.")
-            return
-        splits[parent_id] = updated
-        st.session_state.va_split_requested = True
-
-
-def _render_group_actions(group, parent_id, findings):
-    finding_ids = group["finding_ids"]
-    if not parent_id or len(finding_ids) < 2:
-        return
-    by_location = {}
-    for finding_id in finding_ids:
-        by_location.setdefault(findings[finding_id]["affects"], []).append(finding_id)
-
-    with st.expander("More actions"):
-        selected = st.multiselect(
-            "Detections to split into a new item", finding_ids, key=f"va_group_split_occurrences_{group['group_id']}",
-            format_func=lambda item: f"Row {findings[item]['row_number']} · "
-                                     f"{findings[item]['affects'] or 'Location missing'}"
-                                     + (f" · {findings[item]['parameter']}" if findings[item]["parameter"] else ""),
-        )
-        selected_ids = set(selected)
-        st.button("Split selected detections", key="va_group_split_selected",
-                  on_click=_request_group_split, disabled=not 0 < len(selected_ids) < len(finding_ids),
-                  args=(parent_id, finding_ids, [[item for item in finding_ids if item in selected_ids],
-                                                [item for item in finding_ids if item not in selected_ids]]))
-        if len(by_location) > 1 and "" not in by_location:
-            st.button("Split by location", key="va_group_split_location",
-                      on_click=_request_group_split, args=(parent_id, finding_ids, list(by_location.values())))
-
-
 _DOCUMENT_STATUS_LABELS = {
     "available": "Document evidence available",
     "collection_missing": "Document collection missing",
@@ -810,7 +750,6 @@ _DOCUMENT_STATUS_LABELS = {
     "retrieval_failed": "Document retrieval failed",
     "unavailable": "Document store unavailable",
     "not_checked": "Not checked",
-    "withheld": "Organizational documents withheld for comparison",
 }
 
 
@@ -818,24 +757,12 @@ def _render_group_detections(detections):
     locations = {}
     for detection in detections:
         locations.setdefault(detection["Location"], []).append(detection)
-    with st.expander(f"Affected detections ({len(detections)})"):
-        if len(locations) < len(detections):
-            st.dataframe(pd.DataFrame([
-                {"Location": location or "Location missing", "Detections": len(occurrences),
-                 "Parameters": ", ".join(dict.fromkeys(row["Parameter"] for row in occurrences if row["Parameter"]))}
-                for location, occurrences in locations.items()
-            ]), hide_index=True, width="stretch")
-            with st.expander("Original detection rows"):
-                _render_detection_rows(detections)
-        else:
-            _render_detection_rows(detections)
-
-
-def _render_detection_rows(detections):
-    st.dataframe(pd.DataFrame(detections), hide_index=True, width="stretch", column_order=(
-        "Row", "Location", "Parameter", "CVE", "CWE", "Scanner Severity",
-        "Scanner CVSS", "Scanner CVSS v4", "Assessment Status",
-    ))
+    st.markdown("**Affected locations**")
+    st.dataframe(pd.DataFrame([
+        {"Location": location or "Location missing", "Detections": len(occurrences),
+         "Parameters": ", ".join(dict.fromkeys(row["Parameter"] for row in occurrences if row["Parameter"]))}
+        for location, occurrences in locations.items()
+    ]), hide_index=True, width="stretch")
 
 
 def _render_group_scanner_notes(findings):
@@ -850,16 +777,15 @@ def _render_group_scanner_notes(findings):
             notes[label] = variants
     if not notes:
         return
-    with st.expander("Scanner details"):
-        for label, variants in notes.items():
-            st.markdown(f"**{label}**")
-            for value, rows in variants.items():
-                if len(variants) > 1:
-                    listed = ", ".join(map(str, rows[:5]))
-                    extra = f" and {len(rows) - 5} more" if len(rows) > 5 else ""
-                    st.caption(f"Report rows {listed}{extra}")
-                import html, re
-                st.text(html.unescape(re.sub(r"<[^>]+>", " ", value)))
+    import html, re
+    for label, variants in notes.items():
+        st.markdown(f"**Scanner {label.lower()}**")
+        for value, rows in variants.items():
+            if len(variants) > 1:
+                listed = ", ".join(map(str, rows[:5]))
+                extra = f" and {len(rows) - 5} more" if len(rows) > 5 else ""
+                st.caption(f"Report rows {listed}{extra}")
+            _plain_review_text(html.unescape(re.sub(r"<[^>]+>", " ", value)))
 
 
 def _scanner_model_rejected(review):
@@ -870,44 +796,6 @@ def _scanner_model_rejected(review):
 def _plain_review_text(value):
     # Untrusted model/document/scanner text is plain, escaped and wraps naturally.
     st.html('<div class="review-copy">' + escape(str(value or "")) + '</div>')
-
-
-def _render_group_scanner_review(review, action_reason, triage=None):
-    """Summary only. Audit payloads are rendered in a separate explicit view."""
-    model_output = review.get("model_output") or {}
-    rejected = _scanner_model_rejected(review)
-    valid = not rejected and review.get("model_review_status") in (None, "accepted") and bool(model_output)
-    if triage:
-        impact = triage.get("impact_status") or "Not established"
-        if rejected or (model_output and not valid):
-            impact = "Not established — model output unavailable"
-        st.markdown("**Potential organizational impact**")
-        _plain_review_text(impact)
-    else:
-        st.markdown("**Context-based review urgency**")
-        _plain_review_text((review.get("review_priority") or "Not established").capitalize() if not rejected else "Re-run required")
-        st.markdown("**Potential organizational impact**")
-        _plain_review_text(model_output.get("impact", "Not established").capitalize() if valid else "Not assessed")
-    if rejected:
-        st.warning("The model explanation was rejected. It is not used as evidence. Review the documents manually.")
-    elif review.get("model_review_status") == "failed":
-        st.warning("AI assessment failed. The scanner verification recommendation and retrieved evidence remain available.")
-    elif valid:
-        st.markdown("**Why this matters**")
-        _plain_review_text(model_output.get("reason"))
-        if not any(not item.startswith("asset:") for item in model_output.get("evidence_ids", [])):
-            st.caption("AI explanation is advisory; no organizational document was cited.")
-    else:
-        skip = {"rag_only": "RAG-only mode — no AI call.", "no_accepted_document_evidence": "AI skipped — no accepted document evidence.",
-                "cloud_consent_required": "AI blocked — cloud consent required.", "api_key_required": "AI blocked — API key required."}
-        st.caption(skip.get(review.get("model_skip_reason"), "No accepted AI assessment is available."))
-    if triage and triage.get("scanner_caveat"):
-        st.markdown("**Important scanner limitation**")
-        _plain_review_text(triage["scanner_caveat"])
-    if not valid and (triage or {}).get("reason") and not (triage or {}).get("scanner_caveat"):
-        _plain_review_text(triage["reason"])
-    elif not triage and action_reason and not valid:
-        _plain_review_text(action_reason)
 
 
 def _render_evidence_card(excerpt, partition):
@@ -947,15 +835,28 @@ def _render_evidence_card(excerpt, partition):
 def _render_group_rag(partition, review, document_status, priority, assessments):
     st.markdown("#### Organizational evidence (RAG)")
     st.markdown("**" + rag_outcome(partition, priority, review) + "**")
+    model_status = review.get("model_review_status")
+    model_label = {"custom": "Custom provider", "gemini": "Gemini"}.get(review.get("requested_provider"), "Gemini")
+    if _scanner_model_rejected(review):
+        st.caption(f"The {model_label} assessment did not pass validation. Review the available evidence manually.")
+    elif model_status == "failed":
+        st.caption(f"{model_label} assessment failed. Review the available evidence manually.")
+    elif model_status == "blocked":
+        messages = {
+            "cloud_consent_required": f"{model_label} assessment requires your consent.",
+            "api_key_required": f"Enter an API key for {model_label} in Settings to run AI assessment.",
+        }
+        message = messages.get(review.get("model_skip_reason"))
+        if message:
+            st.caption(message)
+    elif model_status == "accepted" and not partition["analyst"]:
+        reason = (review.get("model_output") or {}).get("reason")
+        if reason:
+            st.markdown(f"**{model_label} assessment**")
+            _plain_review_text(reason)
     if not partition["all"]:
-        if review.get("scanner_mode") == "profile_only":
-            return
-        st.caption(document_status + ". Check the asset mapping and document coverage under More information.")
-        if review.get("review_basis") == "asset_profile":
-            _plain_review_text(review.get("review_reason"))
+        st.caption(document_status + ". Check the business service mapping and uploaded evidence.")
         return
-    if not partition["analyst"] and (partition["priority"] or partition["decision"]):
-        _plain_review_text((review.get("model_output") or {}).get("reason"))
     if partition["applied_cve"]:
         metrics_by_cve = {item for metrics in partition["applied_cve"].values() for item in metrics}
         for cve, case in assessments.items():
@@ -965,20 +866,13 @@ def _render_group_rag(partition, review, document_status, priority, assessments)
             rule = (assessment.get("priority_result") or {}).get("rule_contributions") or []
             if any(item.get("evidence_source") == "contextual.cvss_environmental_score" for item in rule):
                 st.caption(f"{cve} · The priority rule used this Environmental CVSS score. A change to its priority band was not measured.")
-    if not partition["cited"]:
-        if review.get("model_skip_reason") == "rag_only":
-            st.caption("RAG-only mode retrieved these excerpts for manual review. The app kept the scanner-based priority.")
-        elif review.get("review_basis") == "asset_profile":
-            _plain_review_text(review.get("review_reason"))
-        else:
-            st.caption("These excerpts are available to the reviewer. The verdict used other inputs.")
     for excerpt in partition['featured']:
         _render_evidence_card(excerpt, partition)
     if partition['other']:
-        st.caption(f"{len(partition['other'])} additional retrieved excerpt(s) available in More information below.")
+        st.caption(f"More retrieved excerpts in Finding details ({len(partition['other'])}).")
 
 
-def _render_analyst_review(group):
+def _render_analyst_review(group, report):
     if (group.get("patch_priority") or {}).get("kind") == "Informational":
         return
     saved = group.get("analyst_review") or {}
@@ -995,6 +889,7 @@ def _render_analyst_review(group):
     if current == "Confirmed" and saved.get("context_confirmed"):
         current = options[-1]
     with st.expander("Record group review"):
+        st.caption("Save one decision and note for the whole group. Your decision appears in Analysis History.")
         if saved.get("saved_at"):
             st.caption("Saved for this report and group")
         with st.form(f"va_analyst_review_{group_id}"):
@@ -1009,7 +904,7 @@ def _render_analyst_review(group):
                         (excerpts[eid].get("metadata") or {}).get("title") or eid,
                         (excerpts[eid].get("metadata") or {}).get("asset_id"),
                     ))),
-                    help="Use these fields with Confirmed with verified evidence. Split locations with different outcomes first.")
+                    help="If the same evidence does not apply to every affected location, choose Needs more evidence and identify the remaining locations in your note.")
                 impact = st.selectbox("Verified organizational impact", ["material", "limited"],
                                       index=["material", "limited"].index(saved["impact"]) if saved.get("impact") else None,
                                       placeholder="Select the verified impact", format_func=str.capitalize)
@@ -1024,34 +919,16 @@ def _render_analyst_review(group):
                               "context_confirmed": context_confirmed, "note": note.strip(),
                               "impact": impact if context_confirmed else None,
                               "evidence": [evidence_reference(excerpts[eid]) for eid in selected] if context_confirmed else []}
-                    report_id = st.session_state.va_batch["report"]["report_id"]
+                    record.update(filename=report.get("filename"), finding=group["name"])
                     try:
-                        group["analyst_review"] = save_report_review(report_id, review_key(group), record)
+                        group["analyst_review"] = save_report_review(report["report_id"], review_key(group), record)
                     except (OSError, sqlite3.Error):
                         st.error("The decision could not be saved. Your review remains open.")
                     else:
                         st.rerun()
 
 
-def _render_review_diagnostics(retrieval, review, cases):
-    if retrieval is not None:
-        st.markdown("**Retrieval diagnostics**")
-        st.caption(f"Threshold: {retrieval.get('threshold', 'unknown')} · Status: {retrieval.get('status', 'unknown')}")
-        _plain_review_text(retrieval.get("query"))
-        st.json(retrieval, expanded=False)
-    if review:
-        st.markdown("**Model and asset audit**")
-        st.caption("Audit only. Rejected model output is not an accepted assessment.")
-        st.json(review, expanded=False)
-    issues = list(dict.fromkeys(issue for case in cases for issue in case.get("issues", [])))
-    failures = {json.dumps(failure, sort_keys=True): failure for case in cases for failure in case.get("failures", [])}
-    if issues or failures:
-        st.markdown("**Processing details**")
-        st.json({"issues": issues, "failures": list(failures.values())}, expanded=False)
-
-
-def _render_va_batch_results(parent_groups):
-    batch = st.session_state.va_batch
+def _render_va_batch_results(batch):
     if not batch.get("groups"):
         st.info("Run analysis to build the review queue for this report.")
         return
@@ -1119,9 +996,7 @@ def _render_va_batch_results(parent_groups):
     group_detections = [d for d in detections if d['Group ID'] == group_id]
     group_findings = [findings[fid] for fid in group['finding_ids']]
     case_indices = indices_by_group[group_id]
-    cases = [batch['cases'][i] for i in case_indices]
     review, assessments, partition = group_evidence[group_id]
-    retrieval = group.get('retrieval')
     triage = group.get('triage') or {}
     service = group.get('service_scope') or {}
     st.divider()
@@ -1136,7 +1011,7 @@ def _render_va_batch_results(parent_groups):
     locations = list(dict.fromkeys(d.get("Location") for d in group_detections if d.get("Location")))
     if locations:
         st.caption("Affected location" + ("s" if len(locations) > 1 else "") + ":")
-        _plain_review_text(locations[0] + (f"  (+{len(locations)-1} more; see scanner details below)" if len(locations) > 1 else ""))
+        _plain_review_text(locations[0] + (f" (+{len(locations)-1} more in Finding details)" if len(locations) > 1 else ""))
     p = group.get('patch_priority') or {}
     analyst = group.get('analyst_review') or {}
     with st.container(border=True):
@@ -1188,53 +1063,53 @@ def _render_va_batch_results(parent_groups):
             st.markdown("**Still to verify**")
             _plain_review_text(gap)
     _render_group_rag(partition, review, document_status, p, assessments)
-    _render_analyst_review(group)
-    _render_group_actions(group, parent_groups.get(group['finding_ids'][0]), findings)
+    _render_analyst_review(group, batch["report"])
     if assessments:
         _render_group_cve_summary(batch, assessments)
     else:
         st.session_state.analysis_result = None
         st.session_state.analysis_record = None
         st.session_state.analysis_saved = False
-    st.divider()
-    st.markdown("#### More information")
-    choices = ["Hide details", "Additional RAG excerpts", "Affected detections and scanner details", "Inventory and service context", "CVE assessment details", "Audit and diagnostics", "Export review data"]
-    detail = st.selectbox("Choose additional information", choices, key=f"va_detail_{group_id}")
-    if detail == "Additional RAG excerpts":
-        if not partition['other']:
-            st.info("All accepted excerpts are already shown above.")
-        for excerpt in partition['other']:
-            _render_evidence_card(excerpt, partition)
-    elif detail == "Affected detections and scanner details":
+    with st.expander("Finding details"):
         _render_group_detections(group_detections)
         _render_group_scanner_notes(group_findings)
-    elif detail == "Inventory and service context":
-        if service:
-            st.caption("Approved service assets: " + ', '.join(service['asset_ids']))
+        if partition['other']:
+            st.markdown("**Additional RAG excerpts**")
+            for excerpt in partition['other']:
+                _render_evidence_card(excerpt, partition)
         missing = triage.get('missing_profile_fields') or []
-        if missing:
-            st.markdown("**Inventory information to verify**")
-            for field in missing:
-                _plain_review_text(field)
-        else:
-            st.caption("No missing profile fields recorded by this review.")
-        profiles = review.get('service_profiles') or ([review['asset_evidence']] if review.get('asset_evidence') else [])
-        if profiles:
-            st.dataframe(pd.DataFrame(profiles), hide_index=True, width="stretch")
-    elif detail == "CVE assessment details":
-        if cases:
-            st.dataframe(pd.DataFrame([rows[i] for i in case_indices])[["CVE", "Assessment Source", "Technical Severity", "NVD Base CVSS", "Environmental CVSS", "Priority", "Investigation Priority", "Review Priority", "Applicability", "Status", "Next Action"]].drop_duplicates(), hide_index=True, width="stretch")
-        if st.session_state.get('analysis_result'):
-            _render_analysis_result(details_only=True)
-        if assessments:
-            for cve, case in assessments.items():
-                st.caption(cve)
-                st.json(case['assessment'], expanded=False)
-    elif detail == "Audit and diagnostics":
-        if review:
-            _render_group_scanner_review(review, group.get('action_reason'), triage)
-        _render_review_diagnostics(retrieval, review, cases)
-    elif detail == "Export review data":
+        if service or missing:
+            st.markdown("**Asset context**")
+            if service:
+                _plain_review_text(", ".join(service['asset_ids']))
+            if missing:
+                st.caption("Inventory fields to verify")
+                _plain_review_text(", ".join(missing))
+        cve_rows = [rows[i] for i in case_indices if batch['cases'][i].get('cve_id')]
+        if cve_rows:
+            st.markdown("**Reported CVEs**")
+            st.caption("Only CVSS v3.1 enters the assessment. Other NVD scores are shown for reference.")
+            fields = ["CVE", "NVD Status", "NVD Base CVSS", "Applicability", "Environmental CVSS", "Priority", "Next Action"]
+            for row in cve_rows:
+                score = row["NVD Base CVSS"]
+                reference = row["NVD Reference CVSS"]
+                if score is not None:
+                    row["NVD Base CVSS"] = f"{score:.1f} · v3.1"
+                elif reference is not None:
+                    row["NVD Base CVSS"] = f"{reference:.1f} · v{row['NVD Reference CVSS Version']}"
+            cve_table = pd.DataFrame(cve_rows)[fields].drop_duplicates()
+            cve_table["Applicability"] = cve_table["Applicability"].fillna("Not assessed")
+            st.dataframe(cve_table, hide_index=True, width="stretch")
+        selected_cve = st.session_state.get('analysis_result')
+        if selected_cve:
+            st.markdown("**CVSS vectors and priority rationale**")
+            st.code(f"NVD base: {selected_cve['vector_string'] or '—'}\nEnvironmental: {selected_cve['modified_vector'] or '—'}", language="text")
+            _plain_review_text(selected_cve.get('priority_explanation'))
+            remediation = selected_cve["model_output"].get("remediation")
+            if remediation:
+                st.markdown("**Remediation**")
+                _plain_review_text(remediation)
+    with st.expander("Export review data"):
         _render_review_exports(batch, summary, detections)
 
 
@@ -1242,6 +1117,18 @@ def _render_review_exports(batch, summary, detections):
     st.download_button("Export group summaries (CSV)", results_csv(summary), file_name="va_review_groups.csv", mime="text/csv")
     st.download_button("Export detections (CSV)", results_csv(detections), file_name="va_detections.csv", mime="text/csv")
     st.download_button("Export evidence (JSON)", json.dumps(batch, ensure_ascii=False, indent=2), file_name="va_triage_evidence.json", mime="application/json")
+
+
+def _restore_batch_reviews(batch):
+    try:
+        reviews = load_report_reviews(batch["report"]["report_id"])
+    except (OSError, ValueError, sqlite3.Error):
+        st.warning("Saved decisions could not be restored for this report.")
+        return
+    for group in batch["groups"]:
+        review = reviews.get(review_key(group))
+        if review:
+            group["analyst_review"] = review
 
 
 def _render_group_cve_summary(batch, assessments):
@@ -1260,7 +1147,7 @@ def _render_group_cve_summary(batch, assessments):
         st.session_state.analysis_record = None
         st.session_state.analysis_saved = False
         if a:
-            st.info("No NVD base score is available. See CVE assessment details below.")
+            st.info("No NVD base score is available. See Finding details for the reported CVE.")
         return
     asset = a["inputs"]["asset_metadata"]
     record = case_history_record(batch, case, asset)
@@ -1282,10 +1169,9 @@ def _render_group_cve_summary(batch, assessments):
         st.warning("Environmental score is provisional: software applicability is Unknown. Investigation priority is not remediation priority.")
     if a.get("status") == "failed":
         st.error("Contextual assessment failed. Only available baseline and evidence are shown.")
-        st.caption("See CVE assessment details or Audit and diagnostics below.")
     if a.get("warnings"):
         st.warning("Assessment limitations: " + ", ".join(a["warnings"]))
-    _render_analysis_result(summary_only=True)
+    _render_analysis_result()
 
 
 
@@ -1320,8 +1206,6 @@ def _render_vulnerability_analysis():
             st.session_state.va_report_digest = digest
             st.session_state.va_batch = None
             st.session_state.va_report = None
-            st.session_state.va_group_splits = {}
-            st.session_state.pop("va_split_requested", None)
             st.session_state.cloud_consent = False
             st.session_state.analysis_result = None
             st.session_state.analysis_record = None
@@ -1337,15 +1221,6 @@ def _render_vulnerability_analysis():
         if not report:
             st.error(st.session_state.get("va_import_error") or "CSV could not be read.")
             return
-        if not st.session_state.get("va_batch") and not st.session_state.get("va_group_splits"):
-            try:
-                records = load_report_reviews(report["report_id"])
-            except (OSError, ValueError, sqlite3.Error):
-                st.warning("Saved reviews could not be read for this report.")
-            else:
-                st.session_state.va_group_splits = {
-                    key.removeprefix("split:"): record["partitions"] for key, record in records.items() if key.startswith("split:")
-                }
         st.caption(f"{len(report['findings'])} detections imported.")
         with st.expander(f"Original detections ({len(report['findings'])})"):
             st.dataframe(pd.DataFrame(findings_preview(report)), hide_index=True, width="stretch")
@@ -1396,7 +1271,6 @@ def _render_vulnerability_analysis():
                             st.error(str(exc))
                         else:
                             st.session_state.va_batch = None
-                            st.session_state.va_group_splits = {}
                             st.rerun()
             if not members:
                 mapping[target] = ""
@@ -1416,15 +1290,8 @@ def _render_vulnerability_analysis():
         effective_assets = set(mapping.values()) | {aid for service in service_scopes.values() for aid in service["asset_ids"]}
         if any(asset_by_id.get(aid, {}).get("is_synthetic") in (True, "true") for aid in effective_assets):
             st.warning("Some mapped asset profiles contain demo data. Verify those assumptions before acting on their recommendations.")
-        saved_splits = st.session_state.setdefault("va_group_splits", {})
-        candidates = [group for group in suggest_groups(report, mapping, finding_assets=finding_assets) if group["grouping_status"] == "suggested"]
-        parent_groups = {finding_id: group["group_id"] for group in candidates for finding_id in group["finding_ids"]}
-        group_splits = {group["group_id"]: saved_splits[group["group_id"]] for group in candidates
-                        if group["group_id"] in saved_splits}
-        split_requested = st.session_state.pop("va_split_requested", False)
         ready_findings = [finding for finding in report["findings"]
                           if finding["import_status"] == "ready" and finding_assets.get(finding["finding_id"], mapping.get(finding["target"]))]
-        has_mapped_cve = any(finding["cve_ids"] for finding in ready_findings)
         if ready_findings:
             with st.expander("Evidence coverage before analysis", expanded=True):
                 _render_evidence_coverage(effective_assets)
@@ -1438,29 +1305,35 @@ def _render_vulnerability_analysis():
                 if gaps:
                     st.dataframe(pd.DataFrame(gaps), hide_index=True, width="stretch")
                     st.caption("You can still verify scanner findings. Missing facts will not be invented.")
-        scanner_mode = st.radio("Scanner review mode", ("full", "evidence_first", "rag_only", "profile_only"),
-                                format_func={"full": "Full AI + RAG", "evidence_first": "Evidence-first AI", "rag_only": "RAG only (fast)",
-                                             "profile_only": "AI without documents (comparison)"}.__getitem__,
-                                horizontal=True, key="va_scanner_mode",
-                                help="Full: assess all mapped scanner groups. Evidence-first: skip AI without accepted documents. RAG only: retrieve documents and provide verification guidance without scanner AI. CVE/NVD assessments are unchanged.")
-        st.caption("Repeated detections share a review. Hugging Face retrieval remains local. Scanner mode does not change CVE/NVD assessments.")
+        selected_model = model_name.strip() or (DEFAULT_MODEL if provider == DEFAULT_PROVIDER else "")
+        provider_fingerprint = hashlib.sha256(base_url.strip().encode()).hexdigest() if provider == CUSTOM_PROVIDER else ""
+        consent_key = f"custom_consent_{digest}_{provider_fingerprint}" if provider == CUSTOM_PROVIDER else "cloud_consent"
         with st.form("va_analysis_form"):
             consent = False
-            if provider == "gemini" and ready_findings and (has_mapped_cve or scanner_mode != "rag_only"):
-                consent = st.checkbox("I consent to send the sanitized scanner/CVE summary, asset context and accepted document excerpts to Gemini for AI assessment.",
-                                      value=False, key="cloud_consent")
-                st.caption("Only enable cloud inference for evidence approved for external processing. Raw HTTP requests and responses are not sent by the scanner review path.")
+            if ready_findings:
+                if provider == CUSTOM_PROVIDER and base_url.strip():
+                    st.text(f"Custom API destination · {base_url.strip()}")
+                consent = st.checkbox(f"I consent to send the sanitized scanner/CVE summary, asset context and accepted document excerpts to {provider_label} for AI assessment.",
+                                      value=False, key=consent_key)
+                st.caption("Enable AI assessment only for data approved for the selected destination.")
             submitted = st.form_submit_button("Run Analysis", type="primary", width="stretch")
-        if (submitted or split_requested) and not any(mapping.values()):
+        if submitted and not any(mapping.values()):
             st.warning("Save at least one confirmed service context before analysis.")
-            submitted = split_requested = False
-        if submitted or split_requested:
-            selected_model = model_name.strip() or (DEFAULT_OLLAMA_MODEL if provider == "ollama" else DEFAULT_MODEL)
-            if provider == "gemini" and ready_findings and (has_mapped_cve or scanner_mode != "rag_only"):
+            submitted = False
+        if submitted:
+            if ready_findings:
                 if not consent:
-                    st.warning("No cloud consent: Gemini will not be called. Local RAG and scanner verification guidance remain available.")
+                    st.warning("Consent is required for AI assessment. This run will use local RAG and scanner guidance.")
                 elif not api_key.strip():
-                    st.warning("No Gemini API key: local RAG and scanner verification guidance remain available.")
+                    st.warning("Enter an API key in Settings to enable AI assessment. This run will use local RAG and scanner guidance.")
+                elif provider == CUSTOM_PROVIDER:
+                    try:
+                        custom_chat_endpoint(base_url)
+                        if not selected_model:
+                            raise ValueError("Enter the custom provider model name in Settings.")
+                    except ValueError as exc:
+                        st.error(str(exc))
+                        return
             # Re-read exact IDs before analysis; do not trust a stale inventory preview.
             exact_assets = {aid: get_asset_by_id(vector_store, aid) for aid in effective_assets if aid}
             exact_assets = {aid: asset for aid, asset in exact_assets.items() if asset}
@@ -1494,9 +1367,10 @@ def _render_vulnerability_analysis():
                 done, total, stage, last_completion = 0, 0, "Preparing review", None
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     future = executor.submit(run_va_batch, report, mapping, exact_assets,
-                        api_key=api_key.strip(), model=selected_model, provider=provider, context_store=context_store,
+                        api_key=api_key.strip(), model=selected_model, context_store=context_store,
+                        provider=provider, base_url=base_url,
                         cloud_consent=consent, relevance_threshold=confidence_threshold, top_k=DEFAULT_TOP_K,
-                        grouped=True, auto_group=True, group_splits=group_splits, scanner_mode=scanner_mode,
+                        grouped=True, scanner_mode="full",
                         context_status=context_status, on_work_progress=update_work_progress,
                         operational_triage=True, service_scopes=service_scopes, technical_asset_targets=technical_asset_targets)
                     while True:
@@ -1520,25 +1394,19 @@ def _render_vulnerability_analysis():
                             break
                         time.sleep(0.5)
                 batch["elapsed_seconds"] = time.monotonic() - started
-                try:
-                    saved_reviews = load_report_reviews(report["report_id"])
-                except (OSError, ValueError, sqlite3.Error):
-                    st.warning("Saved decisions could not be restored for this report.")
-                else:
-                    for item in batch.get("groups", []):
-                        saved = saved_reviews.get(review_key(item))
-                        if saved:
-                            item["analyst_review"] = saved
+                _restore_batch_reviews(batch)
                 st.session_state.va_batch = batch
+                st.session_state.va_provider_fingerprint = provider_fingerprint
+                st.session_state.va_history_save_failed = False
+                try:
+                    save_scan_run(batch)
+                except (OSError, TypeError, ValueError, sqlite3.Error):
+                    st.session_state.va_history_save_failed = True
                 st.success(f"Analysis finished in {format_duration(batch['elapsed_seconds'])}.")
-                st.session_state.va_group_run_plan = group_splits
                 st.session_state.pop("va_group_select", None)
                 st.session_state.pop("va_cve_select", None)
                 st.session_state.pop("va_review_filter", None)
                 st.session_state.pop("va_review_search", None)
-                for detail_key in list(st.session_state.keys()):
-                    if detail_key.startswith("va_detail_"):
-                        st.session_state.pop(detail_key, None)
             except ValueError as exc:
                 st.error(str(exc))
             finally:
@@ -1547,7 +1415,7 @@ def _render_vulnerability_analysis():
                 eta_box.empty()
                 units_box.empty()
                 current_box.empty()
-        if (submitted or split_requested) and st.session_state.get("va_batch"):
+        if submitted and st.session_state.get("va_batch"):
             st.rerun()
     if st.session_state.get("va_batch"):
         batch = st.session_state.va_batch
@@ -1555,25 +1423,81 @@ def _render_vulnerability_analysis():
             if batch["target_assets"] != mapping or batch.get("finding_assets", {}) != finding_assets or batch.get("service_scopes", {}) != service_scopes or batch.get("technical_asset_targets", []) != sorted(technical_asset_targets):
                 st.warning("Asset mapping changed. Open scan settings below and run analysis again.")
                 return
-            if st.session_state.get("va_group_run_plan") != group_splits:
-                st.warning("Grouping changed. Run analysis again to apply the current grouping.")
-                parent_groups = {}
-            if batch.get("requested_provider") != provider or batch.get("scanner_mode") != scanner_mode or batch.get("requested_model") != (model_name.strip() or (DEFAULT_OLLAMA_MODEL if provider == "ollama" else DEFAULT_MODEL)):
+            if st.session_state.get("va_history_save_failed"):
+                st.warning("The scan ran, but its result could not be saved in Analysis History.")
+            if (batch.get("requested_model") != selected_model or batch.get("requested_provider") != provider
+                    or st.session_state.get("va_provider_fingerprint", "") != provider_fingerprint):
                 st.info("Settings changed. The results below describe the previous run. Re-run to apply the new settings.")
-            _render_va_batch_results(parent_groups)
+            _render_va_batch_results(batch)
 
 
 def _render_analysis_history():
     st.header(":material/history: Analysis History")
-    st.caption("View previous vulnerability assessments.")
+    if batch_id := st.session_state.get("history_open_run"):
+        if st.button("← Back to history"):
+            st.session_state.pop("history_open_run", None)
+            for key in ("va_priority_filter", "va_review_search", "va_group_select", "va_cve_select"):
+                st.session_state.pop(key, None)
+            st.rerun()
+        try:
+            batch = load_scan_result(batch_id)
+        except (OSError, ValueError, sqlite3.Error):
+            st.error("This saved scan result could not be read.")
+            return
+        if not batch:
+            st.info("Only the summary is available for this scan.")
+            return
+        st.subheader("Saved scan result")
+        st.text(f"{batch['report']['filename']} · {batch['created_at'][:19].replace('T', ' ')} UTC")
+        st.caption("Showing evidence from this run and the latest decisions for its groups.")
+        _restore_batch_reviews(batch)
+        _render_va_batch_results(batch)
+        return
+    try:
+        runs, reviews = load_scanner_history()
+    except (OSError, ValueError, sqlite3.Error):
+        st.error("Scanner history could not be read.")
+        runs, reviews = [], []
+    st.subheader("Scanner runs")
+    if runs:
+        st.dataframe(pd.DataFrame([{
+            "Date (UTC)": run["timestamp"][:19].replace("T", " "), "Report": run["filename"],
+            "Detections": run["detections"], "Groups": run["groups"],
+            "Provider": run["provider"].capitalize(), "Model": run["model"],
+            "Accepted AI assessments": run["model_assessments"],
+            "Result": "Available" if run["result_available"] else "Summary only",
+        } for run in runs]), hide_index=True, width="stretch")
+        available = {run["batch_id"]: run for run in runs if run["result_available"]}
+        if available:
+            selected_run = st.selectbox(
+                "Saved scan result", list(available), key="history_run_select",
+                format_func=lambda key: f"{available[key]['timestamp'][:19].replace('T', ' ')} UTC · {available[key]['filename']}",
+            )
+            if st.button("Open result", key="history_open_result", type="primary"):
+                st.session_state.history_open_run = selected_run
+                for key in ("va_priority_filter", "va_review_search", "va_group_select", "va_cve_select"):
+                    st.session_state.pop(key, None)
+                st.rerun()
+    else:
+        st.info("New scanner runs appear here automatically after analysis.")
+    st.subheader("Group reviews")
+    if reviews:
+        st.dataframe(pd.DataFrame([{
+            "Date (UTC)": review["timestamp"][:19].replace("T", " "), "Report": review["report"],
+            "Finding": review["finding"], "Assets": review["assets"], "Decision": review["decision"],
+            "Note": review["note"],
+        } for review in reviews]), hide_index=True, width="stretch")
+    else:
+        st.info("Save a decision using Record group review on a finding.")
 
+    st.subheader("Saved CVE assessments")
     try:
         history = load_history(strict=True)
     except HistoryReadError as exc:
         st.error(f"History could not be loaded: {exc}")
         return
     if not history:
-        st.info("No assessments recorded yet. Results can be saved from the Vulnerability Analysis page after a successful analysis.")
+        st.info("Use Save to history on a CVE assessment to keep its full details here.")
         return
 
     st.caption(f"{len(history)} assessment(s) recorded")

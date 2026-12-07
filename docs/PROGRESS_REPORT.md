@@ -4,6 +4,12 @@ Terakhir diperbarui: 2026-11-18. Dokumen ini merangkum hasil yang telah diperole
 dan pekerjaan tersisa. Klaim empiris mengikuti batas di `RESEARCH_SCOPE.md` dan
 `LIMITATIONS.md`.
 
+Catatan untuk versi aplikasi saat ini: laporan ini mengarsipkan rencana dan
+konfigurasi November 2026. Aplikasi sekarang memakai Gemini untuk inferensi.
+Penggunaan Gemini dengan data perusahaan memerlukan izin pemrosesan cloud
+tersendiri. Lihat panduan [penggunaan](USAGE.md) dan [metodologi](METHODOLOGY.md)
+untuk alur saat ini.
+
 ## 1. Hasil yang telah diperoleh
 
 ### 1.1 Implementasi sistem (selesai)
@@ -54,7 +60,7 @@ Validasi: `pytest -q` → **398 passed, 11 subtests passed**. Empat kegagalan
 sebelum perubahan dan disebabkan arsip snapshot NVD publik yang tidak di-bundle
 (lihat `README.md` bagian "Tests and research status").
 
-Cara memakai model lokal:
+Cara menjalankan konfigurasi model lokal pada versi November 2026:
 
 ```powershell
 ollama serve  # atau pastikan Ollama berjalan

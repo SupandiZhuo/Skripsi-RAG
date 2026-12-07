@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -32,6 +33,21 @@ def _digest(payload: dict) -> str:
                                     ensure_ascii=False).encode()).hexdigest()
 
 
+def _metric_order(metric):
+    return (metric.get("type") != "Primary", metric.get("source") != "nvd@nist.gov",
+            str(metric.get("source") or ""), str((metric.get("cvssData") or {}).get("vectorString") or ""))
+
+
+def _reference_cvss(metrics):
+    """Display a published score only when the record lacks supported CVSS v3.1."""
+    for field, version in (("cvssMetricV40", "4.0"), ("cvssMetricV30", "3.0"), ("cvssMetricV2", "2.0")):
+        for metric in sorted(metrics.get(field, []), key=_metric_order):
+            score = (metric.get("cvssData") or {}).get("baseScore")
+            if type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 10:
+                return {"version": version, "base_score": score, "source": metric.get("source")}
+    return None
+
+
 def normalize_nvd_response(payload: dict, cve_id: str) -> dict[str, Any]:
     """Normalize one exact CVE; retain configuration, metric and source provenance."""
     if not _CVE_PATTERN.fullmatch(cve_id):
@@ -45,10 +61,7 @@ def normalize_nvd_response(payload: dict, cve_id: str) -> dict[str, Any]:
     candidates = [m for m in metrics.get("cvssMetricV31", [])
                   if m.get("cvssData", {}).get("version") == "3.1"
                   and str(m.get("cvssData", {}).get("vectorString", "")).startswith("CVSS:3.1/")]
-    candidates.sort(key=lambda m: (m.get("type") != "Primary",
-                                  m.get("source") != "nvd@nist.gov",
-                                  m.get("source", ""),
-                                  m.get("cvssData", {}).get("vectorString", "")))
+    candidates.sort(key=_metric_order)
     selected = candidates[0] if candidates else {}
     data = selected.get("cvssData", {})
     versions = sorted({str(m.get("cvssData", {}).get("version"))
@@ -64,6 +77,7 @@ def normalize_nvd_response(payload: dict, cve_id: str) -> dict[str, Any]:
         "cvss_version": "3.1" if selected else None,
         "cvss_status": "supported" if selected else ("unsupported_version" if versions else "missing"),
         "available_cvss_versions": versions,
+        "reference_cvss": None if selected else _reference_cvss(metrics),
         "nvd_cvss_source": selected.get("source"),
         "cvss_metric_type": selected.get("type"),
         "metric_selection_policy": SOURCE_POLICY,

@@ -1,16 +1,9 @@
-x-runtime: &runtime
-  build: .
-  image: skripsi-rag:local
-  environment:
-    GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
-    # Docker defaults to local inference, independently of any legacy LLM_PROVIDER in .env.
-    LLM_PROVIDER: ${DOCKER_LLM_PROVIDER:-ollama}
-    OLLAMA_BASE_URL: http://ollama:11434
-    OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1}
-
 services:
   app:
-    <<: *runtime
+    build: .
+    image: skripsi-rag:local
+    environment:
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
     ports:
       - "127.0.0.1:${APP_PORT:-8501}:8501"
     volumes:
@@ -18,42 +11,10 @@ services:
       - app-data:/app/data
       - nvd-cache:/app/.cache/nvd
       - model-cache:/home/app/.cache/huggingface
-    depends_on:
-      ollama:
-        condition: service_healthy
-      ollama-model:
-        condition: service_completed_successfully
     restart: unless-stopped
-
-  # Private Docker-network endpoint; no host Ollama installation or port needed.
-  ollama:
-    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
-    environment:
-      OLLAMA_HOST: 0.0.0.0:11434
-    volumes:
-      - ollama-data:/root/.ollama
-    healthcheck:
-      test: [CMD, ollama, list]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 10s
-    restart: unless-stopped
-
-  # One-shot model provisioning; cached models are not downloaded again.
-  ollama-model:
-    <<: *runtime
-    command: [python, -u, scripts/provision_ollama.py]
-    healthcheck:
-      disable: true
-    depends_on:
-      ollama:
-        condition: service_healthy
-    restart: "no"
 
 volumes:
   chroma-data:
   app-data:
   nvd-cache:
   model-cache:
-  ollama-data:

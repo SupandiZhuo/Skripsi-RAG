@@ -44,7 +44,7 @@ def test_gemini_scanner_uses_validated_document_context():
 @pytest.mark.parametrize(('mode','retrieval','reason'), [('rag_only',True,'rag_only'),('evidence_first',False,'no_accepted_document_evidence')])
 def test_fast_modes_skip_model(mode,retrieval,reason):
     analyzer=Mock()
-    review=run_scanner_review(FINDING,ASSET,provider='ollama',scanner_mode=mode,document_retrieval=setup_retrieval() if retrieval else None,analyzer=analyzer)
+    review=run_scanner_review(FINDING,ASSET,scanner_mode=mode,document_retrieval=setup_retrieval() if retrieval else None,analyzer=analyzer)
     analyzer.assert_not_called()
     assert review['model_review_status']=='skipped'
     assert review['model_skip_reason']==reason
@@ -53,7 +53,7 @@ def test_fast_modes_skip_model(mode,retrieval,reason):
 def test_evidence_first_keeps_ai_with_documents():
     retrieval=setup_retrieval()
     analyzer=Mock(return_value=result('Possible disclosure of payment records.',[retrieval.accepted[0].evidence_id]))
-    review=run_scanner_review(FINDING,ASSET,provider='ollama',scanner_mode='evidence_first',document_retrieval=retrieval,analyzer=analyzer)
+    review=run_scanner_review(FINDING,ASSET,api_key='test',cloud_consent=True,scanner_mode='evidence_first',document_retrieval=retrieval,analyzer=analyzer)
     analyzer.assert_called_once()
     assert review['model_review_status']=='accepted'
 
@@ -68,14 +68,14 @@ def test_actual_gemini_builder_routing(monkeypatch):
     monkeypatch.setattr(llm,'ChatPromptTemplate',prompt_factory)
     monkeypatch.setattr(llm,'_build_llm',builder)
     review=run_scanner_review(FINDING,ASSET,provider='gemini',api_key='key',cloud_consent=True,model='gemini-3.1-flash-lite',document_retrieval=retrieval)
-    builder.assert_called_once_with('key','gemini-3.1-flash-lite','gemini')
+    builder.assert_called_once_with('key','gemini-3.1-flash-lite')
     assert review['model_review_status']=='accepted'
 
 def test_group_units_and_provider_forwarding():
     rows=[finding(CVEList='',Affects=f'/{i}') for i in range(10)]+[finding(CVEList='',Name='Other',ModuleName='other')]
     report=parse_acunetix_csv(csv_bytes(rows)); progress=[]; occurrences=[]
     reviewer=Mock(return_value={'status':'review_ready','review_priority':'normal','llm_provider':'gemini','model_review_status':'accepted'})
-    batch=run_va_batch(report,{rows[0]['Target']:'A'},{'A':{'asset_id':'A'}},provider='gemini',api_key='key',cloud_consent=True,grouped=True,auto_group=True,scanner_reviewer=reviewer,on_work_progress=lambda *e:progress.append(e),on_progress=lambda *e:occurrences.append(e))
+    batch=run_va_batch(report,{rows[0]['Target']:'A'},{'A':{'asset_id':'A'}},provider='gemini',api_key='key',cloud_consent=True,grouped=True,scanner_reviewer=reviewer,on_work_progress=lambda *e:progress.append(e),on_progress=lambda *e:occurrences.append(e))
     assert len(batch['cases'])==11 and batch['work_units']==2 and reviewer.call_count==2
     assert batch['scanner_model_attempts']==batch['scanner_model_accepted']==2
     assert all(c.kwargs['cloud_consent'] and c.kwargs['api_key']=='key' for c in reviewer.call_args_list)

@@ -76,10 +76,9 @@ class State(dict):
 
 class Recorder:
     """Record render calls instead of launching Streamlit."""
-    def __init__(self, batch, detail='Hide details', selected_group=None):
+    def __init__(self, batch, selected_group=None):
         self.session_state=State(va_batch=batch, va_group_select=selected_group)
         self.events=[]
-        self.detail=detail
         self.column_config=SimpleNamespace(TextColumn=lambda **kwargs:kwargs)
     def __enter__(self): return self
     def __exit__(self,*args): return False
@@ -89,7 +88,6 @@ class Recorder:
     def expander(self,*args,**kwargs): self.events.append(('expander',args)); return self
     def selectbox(self,label,options,**kwargs):
         self.events.append(('selectbox',(label,)))
-        if label=='Choose additional information': return self.detail
         return self.session_state.get('va_group_select') if label=='Select a finding to review' else options[0]
     def text_input(self,*args,**kwargs): return ''
     def __getattr__(self,name):
@@ -100,7 +98,7 @@ def fixture_batch(report):
     scope={'name':'Demo service','asset_ids':['WEB','APP','DB']}
     target_assets={f['target']:'WEB' for f in report['findings']}
     batch={'report':report,'target_assets':target_assets,'cases':[],'requested_provider':'gemini','requested_model':'test','scanner_model_attempts':1,'scanner_model_accepted':1,'elapsed_seconds':38}
-    by_finding=_init_group_queue(batch,(),{},True)
+    by_finding=_init_group_queue(batch)
     for f in report['findings']:
         g=by_finding[f['finding_id']]
         r={'model_review_status':'accepted','model_output':{'reason':'If confirmed, protected records could be modified.','impact':'material','evidence_ids':['context:4','context:2'],'verification_needed':'Verify allowed fields.',
@@ -113,14 +111,14 @@ def fixture_batch(report):
     return batch
 
 
-def render(batch,detail='Hide details',selected_group=None):
+def render(batch, selected_group=None):
     import pandas as pd
-    st=Recorder(batch,detail,selected_group)
+    st=Recorder(batch, selected_group)
     namespace=dict(st=st,pd=pd,escape=escape,json=json,format_duration=format_duration, FILTERS=FILTERS,queue_status=queue_status,filter_groups=filter_groups,evidence_partition=evidence_partition,rag_outcome=rag_outcome,review_next_action=review_next_action,scanner_summary=scanner_summary,batch_rows=batch_rows,group_rows=group_rows,occurrence_rows=occurrence_rows,results_csv=results_csv,scanner_output_quality_issue=lambda _:None,_DOCUMENT_STATUS_LABELS={'available':'Document evidence available'})
     tree=ast.parse(UI.read_text(encoding='utf-8'))
-    names={'_plain_review_text','_scanner_model_rejected','_render_group_scanner_review','_render_evidence_card','_render_group_rag','_render_review_diagnostics','_render_va_batch_results','_render_review_exports','_render_group_detections','_render_detection_rows','_render_group_scanner_notes','_render_group_actions','_render_analyst_review'}
+    names={'_plain_review_text','_scanner_model_rejected','_render_evidence_card','_render_group_rag','_render_va_batch_results','_render_review_exports','_render_group_detections','_render_group_scanner_notes','_render_analyst_review'}
     exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[]),str(UI),'exec'),namespace)
-    namespace['_render_va_batch_results']({})
+    namespace['_render_va_batch_results'](batch)
     return st.events
 
 
@@ -128,27 +126,49 @@ def sample_report():
     return parse_acunetix_csv(b'Target,Name,ModuleName,CVEList,Severity,Affects\nhttps://example.test/,Mass Assignment,Auth,,3,/api/demo\n')
 
 
+def test_saved_scan_keeps_existing_summary_only_runs_and_round_trips_result(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from skripsi_rag.review_store import load_scan_result, load_scanner_history, save_scan_run
+
+    path = tmp_path / "scanner_reviews.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE scan_runs (batch_id TEXT PRIMARY KEY, summary TEXT NOT NULL)")
+        db.execute("INSERT INTO scan_runs VALUES (?, ?)", ("old", json.dumps({"filename": "old.csv"})))
+
+    batch = fixture_batch(sample_report())
+    batch.update(batch_id="new", created_at="2026-12-06T00:00:00+00:00")
+    save_scan_run(batch, path)
+    original = load_scan_result("new", path)
+    assert original == batch
+    save_scan_run(batch | {"elapsed_seconds": 100}, path)
+    assert load_scan_result("new", path) == original
+    assert load_scan_result("old", path) is None
+    runs, _ = load_scanner_history(path)
+    assert [(run["batch_id"], run["result_available"]) for run in runs] == [("new", True), ("old", False)]
+
+
 def test_default_render_orders_summary_rag_then_details():
     batch=fixture_batch(sample_report())
     events=render(batch)
     text=str(events)
-    assert text.index('NEXT ACTION') < text.index('Acunetix reported') < text.index('Organizational evidence (RAG)') < text.index('More information')
+    assert text.index('NEXT ACTION') < text.index('Acunetix reported') < text.index('Organizational evidence (RAG)') < text.index('Finding details')
     assert 'Original evidence 4' in text and 'Original evidence 2' in text
     assert 'Potential consequence' in text and 'Exposure' in text
     assert 'Still to verify' in text and 'Verify allowed fields.' in text
-    assert 'Original evidence 0' not in text
+    assert text.index('Finding details') < text.index('Original evidence 0')
     assert not any(n=='json' for n,_ in events)
-    assert sum(n=='dataframe' for n,_ in events) == 1
+    assert sum(n=='dataframe' for n,_ in events) == 2
 
 
-def test_more_information_on_demand_and_exports():
+def test_details_and_report_exports_use_two_collapsed_sections():
     batch=fixture_batch(sample_report())
-    events=render(batch,'Additional RAG excerpts')
-    assert 'Original evidence 0' in str(events)
+    events=render(batch)
+    sections = [args[0] for n, args in events if n == 'expander']
+    assert sections == ['Ranked findings', 'Record group review', 'Finding details', 'Export review data']
+    assert all(args[0] != 'Choose additional information' for n, args in events if n == 'selectbox')
     assert not any(n=='json' for n,_ in events)
-    assert any(n=='json' for n,_ in render(batch,'Audit and diagnostics'))
-    assert sum(n=='download_button' for n,_ in render(batch,'Export review data'))==3
-    assert any(n=='dataframe' for n,_ in render(batch,'Affected detections and scanner details'))
+    assert sum(n=='download_button' for n,_ in events)==3
 
 
 def test_record_group_review_saves_one_decision_for_the_group(tmp_path, monkeypatch):
@@ -171,7 +191,7 @@ def test_record_group_review_saves_one_decision_for_the_group(tmp_path, monkeypa
         if 'review_group' not in st.session_state:
             st.session_state.va_batch = fixture_batch(sample_report())
             st.session_state.review_group = st.session_state.va_batch['groups'][0]
-        scope['_render_analyst_review'](st.session_state.review_group)
+        scope['_render_analyst_review'](st.session_state.review_group, st.session_state.va_batch['report'])
 
     app = AppTest.from_function(review_form).run()
     app.selectbox[0].select('Needs more evidence')

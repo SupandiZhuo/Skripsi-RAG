@@ -41,8 +41,8 @@ class ExperimentConfig:
             raise ValueError("relevance_threshold must be finite and between 0 and 1.")
         if self.temperature != 0:
             raise ValueError("Current LLM adapter supports temperature=0 only.")
-        if not isinstance(self.provider, str) or self.provider not in ("gemini", "ollama"):
-            raise ValueError("provider must be 'gemini' or 'ollama'.")
+        if self.provider != "gemini":
+            raise ValueError("provider must be 'gemini'.")
         if not isinstance(self.seed, int) or isinstance(self.seed, bool):
             raise ValueError("seed must be an integer; provider seed support is not assumed.")
 
@@ -61,9 +61,8 @@ def sha256_file(path):
 def freeze_manifest(config: ExperimentConfig, path, *, input_paths=(), extra=None):
     """Create once, refuse overwrite; capture actual runtime versions and sources.
 
-    A runtime inventory is not a claim of cross-provider determinism. The seed
-    is recorded for orchestration only; the current cloud adapter has no seed
-    parameter. Cloud provider revisions can still change behavior.
+    The manifest records the seed for orchestration. The Gemini adapter has no
+    seed parameter, and Gemini model revisions can change behavior.
     """
     root = Path(__file__).resolve().parents[1]
     config_data = json.loads(json.dumps(asdict(config)))
@@ -71,7 +70,7 @@ def freeze_manifest(config: ExperimentConfig, path, *, input_paths=(), extra=Non
     versions = {}
     for name in ("cvss", "pydantic", "requests", "chromadb", "langchain-chroma",
                  "langchain-core", "langchain-google-genai", "langchain-huggingface",
-                 "langchain-ollama", "sentence-transformers"):
+                 "sentence-transformers"):
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:

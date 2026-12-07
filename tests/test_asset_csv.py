@@ -3,7 +3,14 @@ import io
 
 import pytest
 
-from skripsi_rag.asset_csv import asset_csv_template, apply_asset_import, preview_asset_import, suggest_asset_id
+from skripsi_rag.asset_csv import (
+    apply_asset_files,
+    apply_asset_import,
+    asset_csv_template,
+    preview_asset_files,
+    preview_asset_import,
+    suggest_asset_id,
+)
 from skripsi_rag.ingest_assets import build_v2_document, document_id
 
 
@@ -105,6 +112,42 @@ def test_apply_requires_a_current_preview_when_updates_were_confirmed():
     store = InventoryStore([{"asset_id": "WEB-01", "asset_name": "New external record"}])
     with pytest.raises(ValueError, match="Inventory changed since preview"):
         apply_asset_import(content, store, expected_preview=preview)
+    assert store.writes == []
+
+
+def test_asset_batch_previews_source_files_and_writes_valid_unique_rows():
+    header = ("asset_id", "asset_name")
+    files = [
+        ("web.csv", asset_csv(header, ("WEB-01", "Portal"), ("SHARED", "First version"))),
+        ("database.csv", asset_csv(header, ("DB-01", "Database"), ("SHARED", "Second version"))),
+        ("malformed.csv", asset_csv(("wrong_header",), ("unknown",))),
+    ]
+    store = InventoryStore([{"asset_id": "SHARED", "asset_name": "Existing asset"}])
+    preview = preview_asset_files(files, store.get()["metadatas"])
+    rows, errors = preview
+    assert [(row["source_file"], row["row_number"], row["action"]) for row in rows] == [
+        ("web.csv", 2, "add"), ("web.csv", 3, "invalid"),
+        ("database.csv", 2, "add"), ("database.csv", 3, "invalid"),
+    ]
+    assert all("more than one selected file" in row["errors"][0] for row in rows if row["asset_id"] == "SHARED")
+    assert errors[0][0] == "malformed.csv"
+    assert "unique columns" in errors[0][1]
+    assert store.writes == []
+    assert apply_asset_files(files, store, expected_preview=preview) == preview
+    assert store.writes == [["asset:WEB-01", "asset:DB-01"]]
+    assert store.documents["asset:SHARED"].metadata["asset_name"] == "Existing asset"
+
+
+def test_asset_batch_rechecks_every_file_before_writing():
+    header = ("asset_id", "asset_name")
+    files = [
+        ("web.csv", asset_csv(header, ("WEB-01", "Portal"))),
+        ("database.csv", asset_csv(header, ("DB-01", "Database"))),
+    ]
+    preview = preview_asset_files(files, [])
+    store = InventoryStore([{"asset_id": "DB-01", "asset_name": "New external record"}])
+    with pytest.raises(ValueError, match="Inventory changed since preview"):
+        apply_asset_files(files, store, expected_preview=preview)
     assert store.writes == []
 
 

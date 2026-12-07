@@ -1,6 +1,5 @@
 from unittest.mock import Mock
 from skripsi_rag.scanner_triage import scanner_signals, verification_plan, component_role
-from skripsi_rag.va_grouping import suggest_groups
 from skripsi_rag.va_batch import run_va_batch, occurrence_rows
 from skripsi_rag.va_import import parse_acunetix_csv
 from test_va_import import finding, csv_bytes
@@ -34,7 +33,7 @@ def test_component_mapping_and_group_cache():
     ids=[f['finding_id'] for f in report['findings'][:2]]
     overrides={fid:'APP' for fid in ids}
     reviewer=Mock(return_value={'status':'needs_evidence','asset_evidence':{'internet_exposed':'yes'}})
-    batch=run_va_batch(report,mapping,{x:{'asset_id':x} for x in ['APP','WEB']}, grouped=True, auto_group=True, finding_assets=overrides, operational_triage=True, scanner_reviewer=reviewer)
+    batch=run_va_batch(report,mapping,{x:{'asset_id':x} for x in ['APP','WEB']}, grouped=True, finding_assets=overrides, operational_triage=True, scanner_reviewer=reviewer)
     assert [g['asset_id'] for g in batch['groups']]==['APP','WEB']
     assert reviewer.call_count==2
     assert [c.args[1]['asset_id'] for c in reviewer.call_args_list]==['APP','WEB']

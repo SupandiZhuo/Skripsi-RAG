@@ -1,10 +1,13 @@
 import csv
 import io
+import json
 from unittest.mock import patch
 
 import pytest
 
-from skripsi_rag.context_csv import evidence_csv_template, import_evidence_records, preview_evidence_csv
+from skripsi_rag.context_csv import (
+    evidence_csv_template, import_evidence_records, preview_evidence_csv, preview_evidence_files,
+)
 from skripsi_rag.rag_retrieval import CONTEXT_COLLECTION_NAME
 
 
@@ -24,6 +27,21 @@ def _csv(*rows):
             **row,
         })
     return output.getvalue().encode("utf-8-sig")
+
+
+def _jsonl(**fields):
+    record = {
+        "asset_id": "ASSET-A",
+        "source_id": "ops",
+        "document_id": "policy-1",
+        "source": "Access policy",
+        "source_reference": "operations/access-policy.md",
+        "last_updated": "2026-01-15",
+        "is_synthetic": False,
+        "content": "Access is limited to managers.",
+        **fields,
+    }
+    return json.dumps(record).encode("utf-8")
 
 
 def test_preview_checks_exact_asset_id_and_preserves_multiline_content():
@@ -58,6 +76,42 @@ def test_preview_reports_invalid_provenance_by_row(change, message):
     assert not preview.records
     assert preview.rows[0]["Status"] == "Invalid"
     assert message in preview.rows[0]["Detail"]
+
+
+def test_preview_evidence_files_attributes_mixed_formats_and_keeps_valid_files():
+    files = [
+        ("notes.csv", _csv({}, {"asset_id": "missing"})),
+        ("broken.csv", b"unsupported\nheader"),
+        ("access.JSONL", _jsonl()),
+    ]
+    with patch("skripsi_rag.ingest_assets.Chroma") as chroma:
+        preview = preview_evidence_files(files, {"ASSET-A"})
+    chroma.assert_not_called()
+    assert [(r["Source file"], r["Row"], r["Status"]) for r in preview.rows] == [
+        ("notes.csv", 2, "Ready"), ("notes.csv", 3, "Invalid"), ("access.JSONL", 1, "Ready"),
+    ]
+    assert [(r["source_id"], r["source_reference"]) for r in preview.records] == [
+        ("evidence-csv", "operations/service-notes.md"), ("ops", "operations/access-policy.md"),
+    ]
+    (filename, error), = preview.file_errors
+    assert filename == "broken.csv"
+    assert "Missing evidence CSV columns" in error
+
+
+def test_preview_evidence_files_rejects_conflicts_without_losing_unrelated_records():
+    files = [
+        ("notes.csv", _csv({})),
+        ("notes.jsonl", _jsonl(document_id="notes-2", source_reference="operations/service-notes.md")),
+        ("policy.jsonl", _jsonl()),
+        ("policy-edited.jsonl", _jsonl(source_reference="operations/revised-policy.md")),
+        ("other-asset.jsonl", _jsonl(asset_id="ASSET-B")),
+    ]
+    preview = preview_evidence_files(files, {"ASSET-A", "ASSET-B"})
+    assert [row["Status"] for row in preview.rows] == ["Invalid"] * 4 + ["Ready"]
+    assert all("both CSV and JSONL" in row["Detail"] for row in preview.rows[:2])
+    assert all("Duplicate asset/source/document key" in row["Detail"] for row in preview.rows[2:4])
+    assert [record["asset_id"] for record in preview.records] == ["ASSET-B"]
+    assert preview.file_errors == []
 
 
 def test_import_rechecks_asset_ids_before_opening_document_store():

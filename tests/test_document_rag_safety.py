@@ -364,7 +364,7 @@ def test_group_retrieval_reuses_exact_scoped_evidence_for_cve_and_scanner_review
     retrieved = retrieve_group_context(store, "shared query", "TEST-A", top_k=3, relevance_threshold=0.15)
     nvd = {"cve_id": "CVE-2024-1234", "description": "test finding",
            "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
-    result = run_assessment(nvd, asset, provider="ollama", document_retrieval=retrieved,
+    result = run_assessment(nvd, asset, cloud_consent=True, document_retrieval=retrieved,
                             analyzer=lambda **_: assessment(doc.metadata["chunk_id"]))
     review = run_scanner_review({"name": "test finding"}, asset, document_retrieval=retrieved)
     assert len(store.calls) == 1
@@ -387,7 +387,7 @@ def test_group_retrieval_reports_missing_collection_and_direct_profile_fallback(
     nvd = {"cve_id": "CVE-2024-1234", "description": "test finding",
            "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
     asset = {"asset_id": "TEST-A", "business_criticality": "High"}
-    result = run_assessment(nvd, asset, provider="ollama", document_retrieval=retrieved,
+    result = run_assessment(nvd, asset, cloud_consent=True, document_retrieval=retrieved,
                             analyzer=lambda **_: assessment())
     review = run_scanner_review({"name": "test finding"}, asset, document_retrieval=retrieved)
     for active in (result, review):
@@ -396,7 +396,7 @@ def test_group_retrieval_reports_missing_collection_and_direct_profile_fallback(
         assert "asset_profile_fallback" in active["warnings"]
         assert not active["retrieval"]["accepted"]
     assert result["computed_environmental_score"] is not None
-    wrong_asset = run_assessment(nvd, {"asset_id": "OTHER"}, provider="ollama", document_retrieval=retrieved,
+    wrong_asset = run_assessment(nvd, {"asset_id": "OTHER"}, cloud_consent=True, document_retrieval=retrieved,
                                  analyzer=lambda **_: pytest.fail("wrong-scope context must not reach model"))
     assert wrong_asset["status"] == "failed"
     assert wrong_asset["failures"][0]["stage"] == "retrieval"

@@ -13,7 +13,7 @@ from skripsi_rag.rag_retrieval import (
     CONTEXT_COLLECTION_NAME, get_asset_by_id, build_scanner_document_query, retrieve_group_context,
 )
 from skripsi_rag.va_import import parse_acunetix_csv
-from skripsi_rag.va_grouping import suggest_groups
+from skripsi_rag.va_grouping import group_findings
 from skripsi_rag.llm_assessment import build_scanner_context
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -53,7 +53,7 @@ def main():
     except NotFoundError:
         p.exit(2, 'Organizational document collection missing. Import evidence first.\n')
     findings = {f['finding_id']: f for f in report['findings']}
-    groups = suggest_groups(report, {target: args.asset_id})
+    groups = group_findings(report, {target: args.asset_id})
     results = []
     for group in groups:
         if group['asset_id'] != args.asset_id or group['grouping_status'] == 'excluded':

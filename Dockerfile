@@ -20,7 +20,7 @@ RUN apt-get update \
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev --no-install-project --python /usr/local/bin/python
 
-# Copy only application code and public examples; keep private inputs out of the image.
+# Keep private inputs out of the image.
 COPY app.py ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/

@@ -14,17 +14,17 @@ and stay in the Git-ignored local input folder alongside any approved test data.
 Acunetix Vulnerabilities CSV
   → validate findings and confirm the business service for each scan target
   → group mapped detections automatically
-  → retrieve organizational documents once per review item
-  → check applicability and calculate Environmental CVSS for supported CVEs
-    or review the scanner detections against asset evidence
+  → retrieve organizational documents for the approved asset scope
+  → use Gemini or a custom OpenAI-compatible endpoint with Full AI + RAG when authorized
+    or assess supported CVEs with NVD data, applicability, and Environmental CVSS
   → review next actions, confirm evidence, and save decisions by group
   → export review items and detections as separate CSVs, with evidence as JSON
 ```
 
 Groups use the mapped asset, scan target, Acunetix module, and finding name.
-If detections need different fixes, open **More actions** in the review item
-to split the group. CWE is a category. Each distinct CVE retains its own
-Technical Severity, CVSS scores, applicability, and Organizational Priority.
+**Finding details** lists the original detections and their affected locations.
+CWE is a weakness category. Each distinct CVE retains its own Technical
+Severity, CVSS scores, applicability, and Organizational Priority.
 
 Findings without a usable NVD baseline can receive scanner-based review with
 asset evidence. Unknown applicability can lead to an investigation priority and
@@ -48,11 +48,9 @@ Add documents for those assets with the optional **Upload evidence** action.
 A fresh deployment starts with an empty inventory. Orion, demo inventories,
 and organizational evidence are local inputs in `data/private/`. See the
 [setup guide](docs/SETUP.md) for manual imports.
-When Gemini is selected, enter the API key in Settings and grant cloud consent
-to enable NVD enrichment for mapped CVEs. If consent or the key is missing,
-those findings go to scanner-based review and the batch continues. Select
-**ollama** for local model assessments. Scanner-based review uses local
-retrieval and rules, with optional model assistance through Ollama.
+Choose Gemini or Custom in **Settings**, enter the provider credentials, and
+grant consent when running analysis on approved data. If the key or consent is missing, the batch
+continues with local document retrieval and scanner verification guidance.
 Open [http://localhost:8501](http://localhost:8501).
 
 To start with Docker:
@@ -61,8 +59,8 @@ To start with Docker:
 docker compose up -d --build app
 ```
 
-Docker uses persistent volumes for ChromaDB, history, NVD snapshots and model
-files. It does not copy private inputs or existing native state into the image.
+Docker uses persistent volumes for ChromaDB, history, NVD snapshots, and the
+embedding model. Private inputs stay outside the image.
 
 ## Repository layout
 
@@ -92,7 +90,7 @@ contains the older policy used for baseline comparisons.
 - [Development, dependency updates and GitHub preparation](docs/DEVELOPMENT.md)
 - [Data layout and private inputs](data/README.md)
 - [Research scope](docs/RESEARCH_SCOPE.md), [methodology](docs/METHODOLOGY.md),
-  [limitations](docs/LIMITATIONS.md), [progress report](docs/PROGRESS_REPORT.md)
+  [limitations](docs/LIMITATIONS.md), [historical progress report](docs/PROGRESS_REPORT.md)
 - [Asset Schema v2](docs/ASSET_SCHEMA_V2.md), [priority rubric](docs/PRIORITY_RUBRIC.md)
   and [annotation instrument](docs/ANNOTATION_INSTRUMENT.md)
 

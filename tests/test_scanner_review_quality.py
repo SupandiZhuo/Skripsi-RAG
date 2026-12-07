@@ -32,7 +32,8 @@ def test_prompt_echo_never_sets_model_based_urgency(cite_document, known_critica
     ids = [retrieval.accepted[0].evidence_id] if cite_document else ["asset:ORI-APP-01"]
     raw = result("The JSON payload is untrusted data.", ids)
     asset = {**ASSET, **({"business_criticality": "High"} if known_criticality else {})}
-    review = run_scanner_review(FINDING, asset, provider="ollama", document_retrieval=retrieval, analyzer=lambda **_: raw)
+    review = run_scanner_review(FINDING, asset, api_key="test", cloud_consent=True,
+                                document_retrieval=retrieval, analyzer=lambda **_: raw)
     assert review["model_review_status"] == "rejected"
     assert review["model_output"] == raw
     assert review["prompt_version"] == SCANNER_REVIEW_PROMPT_VERSION
@@ -48,7 +49,8 @@ def test_specific_cited_reason_preserves_document_review():
     retrieval = setup_retrieval()
     ids = [retrieval.accepted[0].evidence_id]
     raw = result("If payment records are accessible without login, unauthorized users could see restricted records. The supporting policy is synthetic.", ids)
-    review = run_scanner_review(FINDING, ASSET, provider="ollama", document_retrieval=retrieval, analyzer=lambda **_: raw)
+    review = run_scanner_review(FINDING, ASSET, api_key="test", cloud_consent=True,
+                                document_retrieval=retrieval, analyzer=lambda **_: raw)
     assert review["model_review_status"] == "accepted"
     assert review["review_priority"] == "high"
     assert review["review_basis"] == "document_evidence"
@@ -56,7 +58,7 @@ def test_specific_cited_reason_preserves_document_review():
 
 
 def test_asset_only_material_does_not_establish_document_based_priority():
-    review = run_scanner_review(FINDING, ASSET, provider="ollama", document_retrieval=setup_retrieval(),
+    review = run_scanner_review(FINDING, ASSET, api_key="test", cloud_consent=True, document_retrieval=setup_retrieval(),
         analyzer=lambda **_: result("If exposed, student records could be disclosed.", ["asset:ORI-APP-01"]))
     assert review["model_review_status"] == "accepted"
     assert review["review_priority"] is None
@@ -65,7 +67,7 @@ def test_asset_only_material_does_not_establish_document_based_priority():
 
 
 def test_unknown_citation_still_rejected():
-    review = run_scanner_review(FINDING, ASSET, provider="ollama", document_retrieval=setup_retrieval(),
+    review = run_scanner_review(FINDING, ASSET, api_key="test", cloud_consent=True, document_retrieval=setup_retrieval(),
         analyzer=lambda **_: result("Possible disclosure.", ["not-in-context"]))
     assert review["model_review_status"] == "failed"
     assert review["model_output"] is None
@@ -78,49 +80,38 @@ def test_legitimate_untrusted_input_discussion_not_blanket_rejected():
 
 
 def test_review_summary_and_rag_display_rejected_output_as_audit_only():
-    """Exercise the actual render functions with a recording UI, not Streamlit runtime."""
     import ast
     from pathlib import Path
-    from contextlib import contextmanager
+    from contextlib import nullcontext
     from html import escape
     from skripsi_rag.review_workspace import evidence_partition, rag_outcome
     source = Path(__file__).resolve().parents[1] / "src/skripsi_rag/ui.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    names = {"_scanner_model_rejected", "_render_group_scanner_review", "_render_group_rag",
-             "_render_evidence_card", "_plain_review_text"}
+    names = {"_scanner_model_rejected", "_render_group_rag", "_render_evidence_card", "_plain_review_text"}
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
 
     class RecordingUI:
         def __init__(self):
-            self.path = []
             self.events = []
-        @contextmanager
-        def expander(self, label, expanded=False):
-            self.events.append((tuple(self.path), "expander", (label, expanded)))
-            self.path.append(label)
-            try:
-                yield self
-            finally:
-                self.path.pop()
-        @contextmanager
+
         def container(self, **kwargs):
-            yield self
-        def columns(self, n):
-            return [self] * n
+            return nullcontext()
+
         def __getattr__(self, name):
-            return lambda *args, **kwargs: self.events.append((tuple(self.path), name, args))
+            return lambda *args, **kwargs: self.events.append((name, args))
 
     ui = RecordingUI()
     scope = dict(st=ui, escape=escape, rag_outcome=rag_outcome, scanner_output_quality_issue=scanner_output_quality_issue)
     exec(compile(tree, str(source), "exec"), scope)
     retrieval = setup_retrieval()
     raw = result("The JSON payload is untrusted data.", [retrieval.accepted[0].evidence_id])
-    review = run_scanner_review(FINDING, ASSET, provider="ollama", document_retrieval=retrieval, analyzer=lambda **_: raw)
-    scope["_render_group_scanner_review"](review, review["review_reason"])
+    review = run_scanner_review(FINDING, ASSET, api_key="test", cloud_consent=True,
+                                document_retrieval=retrieval, analyzer=lambda **_: raw)
     partition = evidence_partition(review["retrieval"], review, {}, rejected=True)
     scope["_render_group_rag"](partition, review, "Available", {}, {})
     events = ui.events
     assert not partition["cited"]
-    assert any(method == "markdown" and args == ("**Retrieved for review**",) for _, method, args in events)
-    assert any(method == "warning" and "rejected" in args[0] for _, method, args in events)
-    assert all(method != "json" and raw["reason"] not in str(args) for _, method, args in events)
+    assert ("markdown", ("**Retrieved for review**",)) in events
+    assert any(method == "caption" and "did not pass validation" in args[0] for method, args in events)
+    assert review["model_output"]["reason"] == raw["reason"]
+    assert all(method != "json" and raw["reason"] not in str(args) for method, args in events)

@@ -17,7 +17,9 @@ def _record_failures(case, result):
         )
 
 
-def _fetch_baseline(cve, fetcher, validate_vector):
+def _fetch_baseline(cve, fetcher):
+    from skripsi_rag.cvss_engine import calculate_cvss, validate_base_vector
+
     try:
         response = fetcher(cve)
         if not isinstance(response, (tuple, list)) or len(response) != 2:
@@ -26,18 +28,26 @@ def _fetch_baseline(cve, fetcher, validate_vector):
         if nvd is not None and (not isinstance(nvd, Mapping) or nvd.get("cve_id") != cve):
             raise ValueError("NVD response must match the requested CVE.")
     except Exception as exc:
-        return None, "nvd_unavailable", {
+        return None, {"status": "nvd_unavailable", "failure": {
             "stage": "nvd", "error_type": "lookup_failure", "exception_class": type(exc).__name__,
-        }
+        }}
     if nvd is None:
-        return None, "nvd_unavailable", {"stage": "nvd", "error_type": "not_available"}
+        return None, {"status": "nvd_unavailable", "failure": {"stage": "nvd", "error_type": "not_available"}}
+    baseline = {key: nvd.get(key) for key in (
+        "vuln_status", "available_cvss_versions", "nvd_cvss_source", "nvd_snapshot_id",
+    )}
+    if str(nvd.get("vuln_status")).strip().lower() in {"reject", "rejected"}:
+        return None, {**baseline, "status": "nvd_rejected"}
     try:
-        validate_vector(nvd.get("vector_string"))
+        vector = validate_base_vector(nvd.get("vector_string"))
+        scores = calculate_cvss(vector)
     except (ValueError, TypeError):
-        return None, "unsupported_or_missing_nvd_cvss", {
+        return None, {**baseline, "reference_cvss": nvd.get("reference_cvss"),
+                      "status": "unsupported_or_missing_nvd_cvss", "failure": {
             "stage": "baseline", "error_type": "unsupported_or_missing_nvd_cvss",
-        }
-    return nvd, None, None
+        }}
+    return nvd, {**baseline, "status": "available", "base_vector": vector,
+                 "base_score": scores["base_score"], "technical_severity": scores["technical_severity"]}
 
 
 def _set_nvd_action(case, assessment):
@@ -60,12 +70,12 @@ def _set_nvd_action(case, assessment):
         case["action_reason"] = "Resolve the assessment warnings or missing evidence before assigning remediation."
 
 
-def _init_group_queue(batch, confirmed, splits, auto_group):
-    from skripsi_rag.va_grouping import resolve_groups
+def _init_group_queue(batch):
+    from skripsi_rag.va_grouping import group_findings
 
     report = batch["report"]
     findings = {finding["finding_id"]: finding for finding in report["findings"]}
-    groups = resolve_groups(report, batch["target_assets"], confirmed=confirmed, splits=splits, auto_group=auto_group, finding_assets=batch.get("finding_assets"))
+    groups = group_findings(report, batch["target_assets"], finding_assets=batch.get("finding_assets"))
     by_finding = {}
     for group in groups:
         members = [findings[finding_id] for finding_id in group["finding_ids"]]
@@ -95,11 +105,12 @@ def _finish_group_queue(batch):
             group["triage"] = dict(plans[0])
             if any(plan["urgency"] == "Prompt verification" for plan in plans):
                 group["triage"]["urgency"] = "Prompt verification"
-        actions = sorted({case["next_action"] for case in cases})
-        reasons = {case["action_reason"] for case in cases}
+        actionable = [case for case in cases if case["status"] != "nvd_rejected"] or cases
+        actions = sorted({case["next_action"] for case in actionable})
+        reasons = {case["action_reason"] for case in actionable}
         if len(actions) == 1:
             group["next_action"] = actions[0]
-            group["action_reason"] = cases[0]["action_reason"] if len(reasons) == 1 else (
+            group["action_reason"] = actionable[0]["action_reason"] if len(reasons) == 1 else (
                 "Open the item to review the reasons for each assessment."
             )
         else:
@@ -112,13 +123,13 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
                  relevance_threshold=0.15, top_k=3, fetcher=None, assessor=None,
                  scanner_reviewer=None, on_progress=None, grouped=False,
                  on_work_progress=None, scanner_mode="full",
-                 confirmed_groups=(), group_splits=None, context_status=None, auto_group=False,
-                 finding_assets=None, operational_triage=False, service_scopes=None, technical_asset_targets=()):
+                 context_status=None,
+                 finding_assets=None, operational_triage=False, service_scopes=None, technical_asset_targets=(),
+                 base_url=""):
     """Triage mapped scanner findings and retain every imported occurrence."""
-    from skripsi_rag.cvss_engine import validate_base_vector
     from skripsi_rag.scanner_triage import verification_plan
     from skripsi_rag.llm_assessment import (
-        DEFAULT_MODEL, DEFAULT_OLLAMA_MODEL, SUPPORTED_PROVIDERS,
+        CUSTOM_PROVIDER, DEFAULT_MODEL, DEFAULT_PROVIDER, SUPPORTED_PROVIDERS, custom_chat_endpoint,
         build_scanner_context, run_scanner_review,
     )
     from skripsi_rag.nvd_client import fetch_cve_from_nvd
@@ -129,14 +140,20 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
     if scanner_mode not in {"full", "evidence_first", "rag_only", "profile_only"}:
         raise ValueError("Invalid scanner review mode")
     if provider not in SUPPORTED_PROVIDERS:
-        raise ValueError("Provider must be Gemini or Ollama.")
-    model = model or (DEFAULT_OLLAMA_MODEL if provider == "ollama" else DEFAULT_MODEL)
-    nvd_block = None
-    if provider == "gemini":
-        if cloud_consent is not True:
-            nvd_block = {"stage": "privacy", "error_type": "cloud_consent_required"}
-        elif not api_key and assessor is None:
-            nvd_block = {"stage": "model", "error_type": "api_key_required"}
+        raise ValueError("Provider must be Gemini or Custom.")
+    model = model or (DEFAULT_MODEL if provider == DEFAULT_PROVIDER else "")
+    custom = {}
+    if provider == CUSTOM_PROVIDER:
+        if cloud_consent and api_key:
+            if not model.strip():
+                raise ValueError("Enter the custom provider model name in Settings.")
+            base_url = custom_chat_endpoint(base_url)
+        custom["base_url"] = base_url
+    assessment_block = None
+    if cloud_consent is not True:
+        assessment_block = {"stage": "privacy", "error_type": "cloud_consent_required"}
+    elif not api_key and assessor is None:
+        assessment_block = {"stage": "model", "error_type": "api_key_required"}
 
     fetcher = fetcher or fetch_cve_from_nvd
     assessor = assessor or run_assessment
@@ -154,7 +171,7 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
     batch = {"service_scopes": scopes, "technical_asset_targets": sorted(technical_asset_targets), "finding_assets": finding_assets, "operational_triage": operational_triage, "batch_id": str(uuid.uuid4()), "created_at": datetime.now(timezone.utc).isoformat(),
              "report": report, "target_assets": dict(target_assets), "cases": [],
              "requested_provider": provider, "requested_model": model, "scanner_mode": scanner_mode}
-    group_by_finding = _init_group_queue(batch, confirmed_groups, group_splits, auto_group) if grouped else {}
+    group_by_finding = _init_group_queue(batch) if grouped else {}
     # Work units count distinct group/CVE pairs, rather than duplicate detection rows.
     # A mixed CVE group can require multiple assessments; duplicate fallback work may be cached.
     def work_key(finding, cve):
@@ -167,6 +184,7 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
         on_work_progress(0, work_total, "Preparing review")
     group_contexts = {}
     nvd_cache = {}
+    nvd_baselines = batch["nvd_baselines"] = {}
     assessment_cache = {}
     scanner_cache = {}
     for index, finding in enumerate(report["findings"]):
@@ -195,21 +213,32 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
                     else:
                         case["action_reason"] = "Correct the import diagnostics in the source CSV."
                     continue
+                nvd = None
+                baseline = {}
+                service = scopes.get(target)
+                needs_component = bool(service and group and group["cve_ids"] and target not in technical_asset_targets)
+                if needs_component:
+                    # A service's grouping anchor does not identify the affected component.
+                    case["asset_id"] = ""
+                    group["asset_id"] = ""
+                if cve:
+                    if cve not in nvd_cache:
+                        nvd_cache[cve], nvd_baselines[cve] = _fetch_baseline(cve, fetcher)
+                    nvd, baseline = nvd_cache[cve], nvd_baselines[cve]
+                    if baseline["status"] == "nvd_rejected":
+                        case.update(status="nvd_rejected", next_action="Disregard rejected CVE",
+                                    assessment_source="nvd", action_reason="The CVE record was rejected.")
+                        continue
+                if cve and assessment_block:
+                    case["failures"].append(assessment_block)
+                if baseline.get("failure"):
+                    case["failures"].append(baseline["failure"])
                 if not asset or asset.get("asset_id") != asset_id:
                     case.update(status="unmapped_asset", next_action="Map asset",
                                 action_reason="Confirm the scan target’s inventory asset.")
                     continue
-                if group and group["grouping_status"] == "suggested":
-                    case.update(status="grouping_review", next_action="Confirm or split",
-                                action_reason="Check whether these detections share a component or fix.")
-                    continue
 
-                service = scopes.get(target)
-                # CVE-containing groups remain exact-asset scoped. Never silently use
-                # a service's internal grouping anchor for software applicability.
-                if service and group and group["cve_ids"] and target not in technical_asset_targets:
-                    case["asset_id"] = ""
-                    group["asset_id"] = ""
+                if needs_component:
                     case.update(status="unmapped_asset", next_action="Confirm CVE asset",
                                 action_reason="Select the verified software component for CVE assessment. Service membership does not confirm applicability.")
                     continue
@@ -217,17 +246,12 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
                 if service_scanner:
                     group["service_scope"] = service
                     case["service_scope"] = service
-                nvd = None
-                if cve and nvd_block:
+                if cve and assessment_block:
+                    nvd = None
                     case["status"] = "blocked"
-                    case["failures"].append(nvd_block)
-                elif cve:
-                    if cve not in nvd_cache:
-                        nvd_cache[cve] = _fetch_baseline(cve, fetcher, validate_base_vector)
-                    nvd, case["status"], failure = nvd_cache[cve]
-                    if failure:
-                        case["failures"].append(failure)
-                else:
+                elif cve and nvd is None:
+                    case["status"] = baseline["status"]
+                elif not cve:
                     case["status"] = "no_cve"
                 retrieval_args = {}
                 withhold_documents = scanner_mode == "profile_only" and nvd is None
@@ -274,7 +298,8 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
                             review = scanner_reviewer(finding, asset, context_store=None if withhold_documents else context_store,
                                 model=model, provider=provider, api_key=api_key,
                                 cloud_consent=cloud_consent, scanner_mode=scanner_mode,
-                                top_k=max(top_k, 5) if service_scanner else top_k, relevance_threshold=relevance_threshold, **retrieval_args)
+                                top_k=max(top_k, 5) if service_scanner else top_k, relevance_threshold=relevance_threshold,
+                                **retrieval_args, **custom)
                             if (not isinstance(review, Mapping) or not isinstance(review.get("status"), str)
                                     or review["status"] not in _REVIEW_STATUSES):
                                 raise ValueError("Scanner review returned an invalid result.")
@@ -306,7 +331,7 @@ def run_va_batch(report, target_assets, assets, *, api_key="", model=None,
                         assessment = assessor(nvd, asset, api_key=api_key,
                             experiment_id="E3", context_store=context_store, model=model,
                             provider=provider, relevance_threshold=relevance_threshold, top_k=top_k,
-                            cloud_consent=cloud_consent, **retrieval_args)
+                            cloud_consent=cloud_consent, **retrieval_args, **custom)
                         if (not isinstance(assessment, Mapping)
                                 or not isinstance(assessment.get("status"), str)
                                 or assessment["status"] not in _ASSESSMENT_STATUSES
@@ -349,8 +374,17 @@ def batch_rows(batch):
     for case in batch["cases"]:
         finding = findings[case["finding_id"]]
         assessment = case["assessment"] or {}
+        baseline = batch.get("nvd_baselines", {}).get(case["cve_id"], {})
         review = case.get("scanner_review") or {}
         source = {"nvd": "NVD", "scanner": "Acunetix"}.get(case.get("assessment_source"), "")
+        base_score = baseline.get("base_score", assessment.get("base_score"))
+        reference = baseline.get("reference_cvss") or {}
+        lookup_status = {
+            "available": "Available", "nvd_rejected": "Rejected",
+            "unsupported_or_missing_nvd_cvss": "No supported CVSS v3.1", "nvd_unavailable": "Unavailable",
+        }.get(baseline.get("status"), "Available" if base_score is not None else "Not looked up")
+        if reference:
+            lookup_status = "Reference only"
         rows.append({"Group ID": case.get("group_id", ""), "Row": finding["row_number"], "Finding": finding["name"],
                      "Target": finding["target"], "Parameter": finding["parameter"],
                      "Location": finding["affects"], "Asset": "" if case.get("service_scope") else case["asset_id"],
@@ -361,7 +395,9 @@ def batch_rows(batch):
                      "Scanner Review Status": review.get("status"),
                      "Scanner Severity": finding["scanner_severity"], "Scanner CVSS": finding["scanner_cvss_score"],
                      "Scanner CVSS v4": finding.get("scanner_cvss4_score"),
-                     "NVD Base CVSS": assessment.get("base_score"), "Technical Severity": assessment.get("technical_severity"),
+                     "NVD Status": lookup_status if case["cve_id"] else "",
+                     "NVD Base CVSS": base_score, "Technical Severity": baseline.get("technical_severity", assessment.get("technical_severity")),
+                     "NVD Reference CVSS": reference.get("base_score"), "NVD Reference CVSS Version": reference.get("version"),
                      "Environmental CVSS": assessment.get("computed_environmental_score"),
                      "Environmental Severity": assessment.get("environmental_severity"),
                      "Contextual Score Status": assessment.get("contextual_score_status"),

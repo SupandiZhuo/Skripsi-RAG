@@ -45,4 +45,9 @@ Weighted kappa, ranking NDCG/Spearman, confidence intervals and statistical sign
 
 Persist exact sanitized model input, accepted/rejected evidence and scores, validated model output, NVD provenance, deterministic vectors/scores, rubric result, config, run/scenario IDs and error statuses. Separate raw sensitive source material from sanitized experiment exports. API keys are environment/UI secrets and never log fields. Treat retrieved documents as untrusted data, not instructions.
 
-Cloud runs require explicit authorization. A checkbox records the operator's confirmation; it is not a substitute for written company permission. Use a local model instead if cloud transfer is prohibited. Limit retention/access of history, cached snapshots and experiment logs; the prototype does not provide multiuser access control.
+Gemini runs require written authorization for the data sent to the cloud.
+The consent checkbox records the operator's confirmation. If authorization
+is limited to collection, keep company data in local retrieval and offline
+checks. Run Gemini experiments only with separately approved inputs, such as
+authorized synthetic scenarios. Limit retention and access to history, cached
+snapshots, and experiment logs.

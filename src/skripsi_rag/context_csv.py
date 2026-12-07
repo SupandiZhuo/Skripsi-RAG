@@ -1,11 +1,11 @@
-"""Validate an evidence CSV and import confirmed documents by inventory asset ID."""
+"""Validate evidence uploads and import confirmed documents by inventory asset ID."""
 
 import csv
 import hashlib
 import io
 import json
-from collections import Counter
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import date
 
 from skripsi_rag.ingest_assets import CHROMA_PERSIST_DIR, build_context_documents, ingest_context_records
@@ -20,6 +20,11 @@ _MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 class EvidenceImportPreview:
     rows: list[dict]
     records: list[dict]
+    file_errors: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _document_key(record):
+    return (record["asset_id"], record["source_id"], record["document_id"])
 
 
 def evidence_csv_template() -> bytes:
@@ -141,7 +146,7 @@ def preview_evidence_jsonl(content: bytes, asset_ids) -> EvidenceImportPreview:
             if not isinstance(record, dict):
                 raise ValueError("Expected a JSON object.")
             build_context_documents(record)
-            identity = (record["asset_id"], record["source_id"], record["document_id"])
+            identity = _document_key(record)
             submitted.append((number, record, identity, ""))
         except (ValueError, TypeError, KeyError) as exc:
             submitted.append((number, {}, None, str(exc)))
@@ -162,4 +167,46 @@ def preview_evidence_jsonl(content: bytes, asset_ids) -> EvidenceImportPreview:
                              "Title": record.get("title", record.get("source", "")),
                              "Source reference": record.get("source_reference", ""),
                              "Status": "Invalid" if detail else "Ready", "Detail": detail})
+    return preview
+
+
+def preview_evidence_files(files, asset_ids) -> EvidenceImportPreview:
+    """Preview a mixed selection and exclude conflicting documents before indexing."""
+    asset_ids = set(asset_ids)
+    preview = EvidenceImportPreview(rows=[], records=[])
+    ready = []
+    keys = Counter()
+    formats_by_reference = defaultdict(set)
+    for filename, content in files:
+        extension = filename.rpartition(".")[2].casefold()
+        try:
+            if extension == "jsonl":
+                parsed = preview_evidence_jsonl(content, asset_ids)
+            elif extension == "csv":
+                parsed = preview_evidence_csv(content, asset_ids)
+            else:
+                raise ValueError("Evidence files must use the .csv or .jsonl extension.")
+        except ValueError as exc:
+            preview.file_errors.append((filename, str(exc)))
+            continue
+
+        records = iter(parsed.records)
+        for row in parsed.rows:
+            attributed_row = {"Source file": filename, **row}
+            preview.rows.append(attributed_row)
+            if row["Status"] == "Ready":
+                record = next(records)
+                key = _document_key(record)
+                reference = (record["asset_id"], record["source_reference"])
+                keys[key] += 1
+                formats_by_reference[reference].add(extension)
+                ready.append((attributed_row, record, key, reference))
+
+    for row, record, key, reference in ready:
+        if keys[key] > 1:
+            row.update(Status="Invalid", Detail="Duplicate asset/source/document key across selected files.")
+        elif len(formats_by_reference[reference]) > 1:
+            row.update(Status="Invalid", Detail="This asset and source reference appear in both CSV and JSONL. Use one format.")
+        else:
+            preview.records.append(record)
     return preview
